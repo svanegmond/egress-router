@@ -6,6 +6,10 @@ Pair with [swf](https://github.com/svanegmond/swf) (Tiny Software Factory) or an
 
 **Keywords:** credential proxy, API gateway, egress control, OAuth 2.0, PKCE, device code, OpenRouter, Anthropic, OpenAI Codex, OpenCode Go, Google Gmail/Drive/Docs/Sheets/Calendar, Prometheus, grant policy, least privilege, Node.js ESM
 
+![Operator console: grant matrix and request outcomes](docs/images/overview.jpg)
+
+![Egressors: bearer keys and per-client grants](docs/images/egressors.jpg)
+
 ## What it does
 
 - Holds upstream credentials in one `state.json` (mode 0600); callers never see them
