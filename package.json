@@ -1,0 +1,14 @@
+{
+  "name": "egress-router",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "description": "Credential egress proxy with grant policy, OAuth refresh, and Prometheus metrics",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --import ./test/support/clean-env.mjs --import ./test/support/no-network.mjs --test ./*.test.mjs"
+  }
+}

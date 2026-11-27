@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Egressors · egress router</title>
+<link rel="stylesheet" href="/console/console.css">
+<style>
+  .eg-card { display: grid; gap: 16px; align-content: start; }
+  .eg-head { display: flex; align-items: center; gap: 12px; }
+  .eg-head .mono-badge { width: 40px; height: 40px; font-size: var(--fs-sm); }
+  .eg-head .grow { flex: 1; }
+  .grant-rows { display: grid; gap: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .grant-row { display: grid; grid-template-columns: 150px 1fr 150px 100px; gap: 12px; align-items: center; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+  .grant-row:last-child { border-bottom: 0; }
+  .grant-row[data-status="missing"] { background: var(--danger-soft); }
+  .grant-row[data-status="failing"] { background: var(--warn-soft); }
+  .grant-row[data-status="deleted"] { background: var(--danger-soft); }
+  .egressor-key { font-family: var(--mono); font-size: var(--fs-lg); padding: 14px; border-radius: 8px; background: var(--bg); border: 1px dashed var(--accent-border); word-break: break-all; }
+  .mini { display: flex; gap: 18px; font-size: var(--fs-sm); color: var(--fg-dim); flex-wrap: wrap; }
+  .mini b { color: var(--fg); font-variant-numeric: tabular-nums; font-weight: 650; }
+  .mini .bad b { color: var(--danger); }
+  .mini .warn b { color: var(--warn); }
+</style>
+</head>
+<body>
+<div id="content" class="page"></div>
+<script src="/console/snapshot.js"></script>
+<script src="/console/console.js"></script>
+<script>
+"use strict";
+mountChrome("egressors", "Egressors");
+
+function card(e) {
+  const rows = Model.requests({ egressor: e.id });
+  const n = (outcome) => Model.sum(rows.filter((r) => r.outcome === outcome));
+  const grants = Model.grantsOf(e.id).map((g) => {
+    const status = Model.grantStatus(g);
+    return `<div class="grant-row" data-status="${status}">${upstreamTag(g.upstream)}<span class="row" style="gap:4px">${perms(g.permissions)}</span>${credentialTag(g.credential)}${status === "present" ? `<span class="faint small num">${fmt.compact(Model.sum(Model.requests({ egressor: e.id, upstream: g.upstream })))} req</span>` : statusChip(status)}</div>`;
+  }).join("");
+  return `<article class="card eg-card" aria-labelledby="eg-${esc(e.id)}">
+    <div class="eg-head"><span class="mono-badge" aria-hidden="true">${esc(e.id.slice(0, 2))}</span><div class="grow"><h2 id="eg-${esc(e.id)}">${esc(e.id)}</h2></div>${btn("Delete", { cls: "sm danger", attrs: `data-delete="${esc(e.id)}"` })}</div>
+    <div class="mini"><span><b>${fmt.n(n("forward"))}</b> forward</span><span class="warn"><b>${fmt.n(n("deny"))}</b> deny</span><span class="bad"><b>${fmt.n(n("no-credential"))}</b> no-credential</span><span class="faint">since restart</span></div>
+    <div class="stack"><div class="row"><span class="eyebrow">Grants · ${Model.grantsOf(e.id).length}</span><span class="grow"></span><a class="btn ghost sm" href="overview.html">Edit grants</a></div>
+      ${grants ? `<div class="grant-rows">${grants}</div>` : ""}</div>
+  </article>`;
+}
+
+$("#content").innerHTML = `
+  <div class="page-head"><div class="grow"><h1>Egressors</h1></div>${btn("Create egressor", { cls: "primary", attrs: "data-create" })}</div>
+  <div class="grid-2">${S.egressors.map(card).join("")}</div>`;
+
+$("[data-create]").addEventListener("click", () => {
+  const m = openModal(`<div class="row"><h2 id="modal-title" style="flex:1">Create egressor</h2>${closeBtn}</div>
+    <label class="field"><span>Name</span><input class="input mono" data-name autocomplete="off" spellcheck="false"></label><p class="err" data-err role="alert"></p>
+    <div class="actions"><button type="button" class="btn ghost" data-close>Cancel</button><button type="button" class="btn primary" data-go>Create</button></div>`);
+  $("[data-go]", m).addEventListener("click", async () => {
+    let reply;
+    if (!(await attempt(m, async () => { reply = await api("egressor-create", { id: $("[data-name]", m).value.trim() }); }))) return;
+    const name = $("[data-name]", m).value.trim();
+    const s = openModal(`<h2 id="modal-title" class="mono">${esc(name)}</h2><p class="dim">The key is shown once.</p><div class="egressor-key" tabindex="0">${esc(reply.key)}</div>
+      <div class="actions"><button type="button" class="btn" data-copy>Copy</button><button type="button" class="btn primary" data-done>Done</button></div>`);
+    $("[data-copy]", s).addEventListener("click", () => {
+      // The console is served over plain http, where browsers withhold navigator.clipboard; a selection copy still works.
+      const range = document.createRange();
+      range.selectNodeContents($(".egressor-key", s));
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      toast(document.execCommand("copy") ? "Copied" : "Selected; press ⌘C to copy");
+    });
+    $("[data-done]", s).addEventListener("click", () => location.reload());
+  });
+});
+
+$$("[data-delete]").forEach((b) => b.addEventListener("click", () => {
+  const id = b.dataset.delete;
+  const grants = Model.grantsOf(id);
+  const m = openModal(`<h2 id="modal-title">Delete ${esc(id)}?</h2>
+    <p>Its key is revoked and its grants are removed.</p>
+    ${grants.length ? `<p class="nowrap">${grants.map((g) => esc(g.upstream)).join(", ")}</p>` : ""}<p class="err" data-err role="alert"></p>
+    <div class="actions"><button type="button" class="btn ghost" data-close>Cancel</button><button type="button" class="btn danger" data-go>Delete</button></div>`);
+  $("[data-go]", m).addEventListener("click", async () => { if (await attempt(m, () => api("egressor-delete", { id }))) reloadDone(`Deleted ${id}`); });
+}));
+</script>
+</body>
+</html>

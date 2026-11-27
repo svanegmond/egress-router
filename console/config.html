@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Config · egress router</title>
+<link rel="stylesheet" href="/console/console.css">
+<style>
+  .io { display: grid; gap: 14px; align-content: start; }
+  .io .big { justify-self: start; padding: 10px 16px; font-size: var(--fs-md); }
+  .drop { border: 2px dashed var(--border-strong); border-radius: 10px; padding: 26px; text-align: center; color: var(--fg-dim); display: grid; gap: 10px; justify-items: center; }
+</style>
+</head>
+<body>
+<div id="content" class="page"></div>
+<script src="/console/snapshot.js"></script>
+<script src="/console/console.js"></script>
+<script>
+"use strict";
+mountChrome("config", "Config");
+
+const counts = (state) => `${state.egressors} egressors · ${state.credentials} credentials · ${state.grants} grants`;
+const here = { egressors: S.egressors.length, credentials: S.credentials.filter((c) => c.kind !== null).length, grants: S.grants.length };
+
+$("#content").innerHTML = `<div class="page-head"><div class="grow"><h1>Config</h1></div></div>
+  <div class="grid-2">
+    <section class="card io" aria-labelledby="ex-h"><h2 id="ex-h">Export</h2>
+      <dl class="kv"><dt>Holds</dt><dd>${counts(here)}</dd><dt>Secrets</dt><dd>included</dd></dl>
+      ${btn(`${icon("download")} Export state.json`, { cls: "primary big", attrs: "data-export" })}
+    </section>
+    <section class="card io" aria-labelledby="im-h"><h2 id="im-h">Import</h2>
+      ${S.fresh
+        ? `<div class="drop">${icon("upload")}<span>Choose an exported state.json</span>${btn("Choose file", { attrs: "data-import" })}<input type="file" accept="application/json,.json" data-file hidden></div>`
+        : `<div class="drop">${icon("upload")}<span>Import needs a fresh router</span><span class="small faint">this router has ${counts(here)}</span></div>`}
+    </section>
+  </div>
+  <section class="card" aria-labelledby="pw-h"><div class="card-head"><h2 id="pw-h">Console password</h2></div>
+    <dl class="kv"><dt>Change or forgotten</dt><dd class="mono">/var/lib/swf/egress/console-password</dd></dl></section>`;
+
+$("[data-export]").addEventListener("click", () => {
+  const m = openModal(`<h2 id="modal-title">Export state.json</h2>
+    <label class="field"><span>Console password</span><input class="input" data-pw type="password" autocomplete="current-password"></label><p class="err" data-err role="alert"></p>
+    <div class="actions"><button type="button" class="btn ghost" data-close>Cancel</button><button type="button" class="btn primary" data-go>Export</button></div>`);
+  $("[data-go]", m).addEventListener("click", async () => {
+    const saved = await attempt(m, async () => {
+      const res = await post("export", { password: $("[data-pw]", m).value });
+      const body = await res.json();
+      if (!res.ok || typeof body.error === "string") throw new Error(body.error ?? "export failed");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(body)], { type: "application/json" }));
+      link.download = "egress-state.json";
+      link.click();
+      URL.revokeObjectURL(link.href);
+    });
+    if (saved) closeOverlays();
+  });
+});
+
+$("[data-import]")?.addEventListener("click", () => $("[data-file]").click());
+$("[data-file]")?.addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  let state;
+  try {
+    state = JSON.parse(await file.text());
+  } catch {
+    toast("That file is not JSON");
+    return;
+  }
+  const m = openModal(`<h2 id="modal-title">Import ${esc(file.name)}?</h2>
+    <dl class="kv"><dt>Contains</dt><dd>${counts({ egressors: Object.keys(state.egressors ?? {}).length, credentials: Object.keys(state.credentials ?? {}).length, grants: Object.values(state.grants ?? {}).reduce((n, held) => n + Object.keys(held).length, 0) })}</dd></dl><p class="err" data-err role="alert"></p>
+    <div class="actions"><button type="button" class="btn ghost" data-close>Cancel</button><button type="button" class="btn primary" data-go>Import</button></div>`);
+  $("[data-go]", m).addEventListener("click", async () => { if (await attempt(m, () => api("import", { state }))) reloadDone("Imported"); });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overview · egress router</title>
+<link rel="stylesheet" href="/console/console.css">
+<style>
+  .matrix-wrap { overflow-x: auto; }
+  .matrix { border-collapse: separate; border-spacing: 0; width: 100%; table-layout: fixed; }
+  .matrix th, .matrix td { border-bottom: 1px solid var(--border); text-transform: none; letter-spacing: 0; }
+  .matrix th:first-child { width: 152px; }
+  .matrix thead th { vertical-align: bottom; padding: 4px 2px 6px; overflow: hidden; }
+  .matrix thead .mono-badge { display: none; }
+  .matrix thead .egressor-tag { max-width: 100%; gap: 0; }
+  .matrix tbody th { font-size: var(--fs-sm); color: var(--fg); font-weight: 550; padding: 2px 8px 2px 2px; overflow: hidden; }
+  .matrix td { padding: 2px; }
+  .matrix tr.issuer.open th { border-bottom: 0; padding-bottom: 0; }
+  .matrix tr.issuer.open td { padding: 0; border-bottom: 0; }
+  .group-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 650; cursor: pointer; }
+  .group-toggle .twist { color: var(--fg-dim); font-size: var(--fs-xs); }
+  .group-toggle .count { color: var(--fg-faint); font-weight: 550; }
+  .cell { width: 100%; height: 28px; display: flex; align-items: center; gap: 2px; text-align: left; padding: 0 4px; overflow: hidden; border-radius: 5px; border: 1px solid var(--border-strong); border-left: 3px solid var(--u, var(--border-strong)); background: color-mix(in srgb, var(--u, var(--fg-dim)) 7%, var(--bg-card)); color: var(--fg); font: inherit; font-size: var(--fs-xs); line-height: var(--lh-tight); cursor: pointer; }
+  .cell:hover { border-color: var(--fg-dim); }
+  .cell .chips { display: flex; flex-wrap: nowrap; gap: 2px; min-width: 0; flex: 0 1 auto; max-width: 100%; }
+  .cell .chip.perm { padding: 0 2px; line-height: 14px; border-radius: 3px; color: var(--u, var(--fg)); border-color: color-mix(in srgb, var(--u, var(--border)) 50%, var(--border)); background: color-mix(in srgb, var(--u, transparent) 14%, transparent); }
+  .cell .exc { font-family: var(--mono); color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .cell .req { margin-left: auto; color: var(--fg-faint); font-variant-numeric: tabular-nums; flex: none; }
+  .cell .mark { color: var(--danger); font-weight: 700; flex: none; }
+  .cell:is([data-status="missing"], [data-status="deleted"]) { background: var(--danger-soft); border-color: var(--danger-border); border-left-color: var(--danger); }
+  .cell[data-status="failing"] { border-color: var(--warn-border); border-left-color: var(--warn); background: var(--warn-soft); }
+  .cell.none { border: 1px dashed transparent; background: transparent; color: var(--fg-faint); justify-content: center; }
+  .cell.none:hover { border-color: var(--border-strong); }
+  .cell.none .denied { color: var(--warn); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .legend-model { display: flex; flex-wrap: wrap; gap: 10px 26px; align-items: center; font-size: var(--fs-sm); color: var(--fg-dim); margin-bottom: 14px; }
+  .legend-model .item { display: inline-flex; gap: 8px; align-items: center; }
+  .legend-model b { color: var(--fg); font-weight: 650; }
+  .sw { width: 14px; height: 14px; border-radius: 4px; display: inline-block; border: 1px solid var(--border-strong); }
+  .perm-list { display: grid; gap: 10px; }
+  .perm-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: grid; gap: 8px; cursor: pointer; }
+  .perm-item:has(input:checked) { border-color: var(--accent-border); background: var(--accent-soft); }
+  .perm-item .row b { font-family: var(--mono); }
+  .perm-item input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+  .versions { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; }
+  .versions li { display: flex; gap: 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+  .versions li .grow { flex: 1; }
+  details summary { cursor: pointer; color: var(--fg-dim); font-size: var(--fs-sm); }
+  details[open] summary { margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div id="content" class="page"></div>
+<script src="/console/snapshot.js"></script>
+<script src="/console/console.js"></script>
+<script>
+"use strict";
+mountChrome("overview", "Overview");
+
+const total = Model.sum(S.requests);
+const by = (outcome) => Model.sum(Model.requests({ outcome }));
+const upstream5xx = Model.sum(S.requests.filter((r) => r.outcome === "forward" && r.status.startsWith("5")));
+const answered503 = (grants) => Model.sum(S.requests.filter((r) => r.outcome === "no-credential" && grants.some((g) => g.egressor === r.egressor && g.upstream === r.upstream)));
+const pct = (a, b) => (b ? `${(a / b * 100).toFixed(1)}%` : "—");
+const naming = (grants) => grants.map((g) => `${esc(g.egressor)} → ${esc(g.upstream)}`).join(", ");
+
+function alerts() {
+  return Model.degraded().map((c) => {
+    const affected = Model.grantsUsing(c.name);
+    if (c.status === "missing") {
+      return `<div class="alert">${icon("alert")}<div class="grow"><b><span class="mono">${esc(c.name)}</span> missing</b> · ${naming(affected)} answers 503 · ${fmt.n(answered503(affected))} since restart</div>${btn("Edit grant", { attrs: `data-grant-e="${esc(affected[0].egressor)}" data-grant-u="${esc(affected[0].upstream)}"` })}</div>`;
+    }
+    return `<div class="alert" data-tone="warn">${icon("clock")}<div class="grow"><b><span class="mono">${esc(c.name)}</span> refresh failing</b> · ${affected.length ? naming(affected) : "no grants"}</div><a class="btn" href="credentials.html">Credentials</a></div>`;
+  }).join("");
+}
+
+function issuerGroups() {
+  const groups = [];
+  for (const upstream of S.upstreams) {
+    const last = groups[groups.length - 1];
+    if (last?.issuer === upstream.issuer) last.upstreams.push(upstream);
+    else groups.push({ issuer: upstream.issuer, upstreams: [upstream] });
+  }
+  return groups;
+}
+
+function usualCredential(egressor, issuer) {
+  const counts = new Map();
+  for (const upstream of S.upstreams) {
+    if (upstream.issuer !== issuer) continue;
+    const grant = Model.grant(egressor, upstream.id);
+    if (!grant) continue;
+    counts.set(grant.credential, (counts.get(grant.credential) ?? 0) + 1);
+  }
+  let best = null;
+  let bestCount = 0;
+  let tie = false;
+  for (const [name, count] of counts) {
+    if (count > bestCount) { best = name; bestCount = count; tie = false; }
+    else if (count === bestCount) tie = true;
+  }
+  return tie ? null : best;
+}
+
+function initials(upstreamId, names) {
+  const declared = Model.upstream(upstreamId).permissions;
+  return names.map((name) => {
+    const letter = name.slice(0, 1).toUpperCase();
+    const clash = declared.some((other) => other !== name && other.slice(0, 1).toUpperCase() === letter);
+    const text = clash ? name.slice(0, 2) : letter;
+    return `<span class="chip perm" title="${esc(name)}">${esc(text)}</span>`;
+  }).join("");
+}
+
+function requestCount(egressor, upstream) {
+  const count = Model.sum(Model.requests({ egressor, upstream }));
+  return count ? `<span class="req" title="${fmt.n(count)} requests">${fmt.compact(count)}</span>` : "";
+}
+
+const openGroups = new Set();
+
+function cell(egressor, upstream) {
+  const grant = Model.grant(egressor, upstream);
+  if (!grant) {
+    const denied = Model.sum(Model.requests({ egressor, upstream, outcome: "deny" }));
+    const body = denied ? `<span class="denied" title="${fmt.n(denied)} denied">${fmt.compact(denied)} denied</span>` : "+";
+    return `<td><button type="button" class="cell none" data-e="${esc(egressor)}" data-u="${esc(upstream)}" aria-label="${esc(egressor)} holds no grant on ${esc(upstream)}${denied ? `, ${denied} denied` : ""}">${body}</button></td>`;
+  }
+  const status = Model.grantStatus(grant);
+  const usual = usualCredential(egressor, Model.upstream(upstream).issuer);
+  const cred = grant.credential === usual ? "" : `<span class="exc" title="credential ${esc(grant.credential)}">${esc(grant.credential)}</span>`;
+  const mark = status === "missing" || status === "deleted" ? `<span class="mark">503</span>` : "";
+  return `<td><button type="button" class="cell" data-status="${esc(status)}" style="--u:${Model.slot(upstream)}" data-e="${esc(egressor)}" data-u="${esc(upstream)}" aria-label="${esc(egressor)} holds ${esc(grant.permissions.join(", "))} on ${esc(upstream)}; credential ${esc(grant.credential)} ${esc(status)}"><span class="chips">${initials(upstream, grant.permissions)}</span>${cred}${mark}${requestCount(egressor, upstream)}</button></td>`;
+}
+
+function summaryCell(egressor, group) {
+  const grants = group.upstreams.flatMap((upstream) => {
+    const grant = Model.grant(egressor, upstream.id);
+    return grant ? [{ upstream, grant }] : [];
+  });
+  const denied = group.upstreams.reduce((total, upstream) => total + Model.sum(Model.requests({ egressor, upstream: upstream.id, outcome: "deny" })), 0);
+  if (grants.length === 0) {
+    const body = denied ? `<span class="denied" title="${fmt.n(denied)} denied">${fmt.compact(denied)} denied</span>` : "";
+    return `<td><button type="button" class="cell none" data-group="${esc(group.issuer)}" aria-label="${esc(group.issuer)} for ${esc(egressor)}${denied ? `, ${denied} denied` : ", no grants"}">${body}</button></td>`;
+  }
+  const worst = ["present", "failing", "missing", "deleted"];
+  const status = grants.map(({ grant }) => Model.grantStatus(grant)).reduce((held, next) => (worst.indexOf(next) > worst.indexOf(held) ? next : held));
+  const chips = grants.map(({ upstream }) => {
+    const short = upstream.id.startsWith(`${group.issuer}-`) ? upstream.id.slice(group.issuer.length + 1) : upstream.id;
+    return `<span class="chip perm" style="--u:${Model.slot(upstream.id)}" title="${esc(upstream.id)}">${esc(short.slice(0, 2))}</span>`;
+  }).join("");
+  const requests = grants.reduce((total, { upstream }) => total + Model.sum(Model.requests({ egressor, upstream: upstream.id })), 0);
+  const count = requests ? `<span class="req" title="${fmt.n(requests)} requests">${fmt.compact(requests)}</span>` : "";
+  const mark = status === "missing" || status === "deleted" ? `<span class="mark">503</span>` : "";
+  return `<td><button type="button" class="cell" data-status="${esc(status)}" data-group="${esc(group.issuer)}" aria-label="${esc(group.issuer)} for ${esc(egressor)}: ${grants.map(({ upstream }) => upstream.id).join(", ")}; ${esc(status)}"><span class="chips">${chips}</span>${mark}${count}</button></td>`;
+}
+
+function groupRows(group) {
+  const multi = group.upstreams.length > 1;
+  const open = !multi || openGroups.has(group.issuer);
+  const head = multi
+    ? `<tr class="issuer${open ? " open" : ""}"><th scope="row"><button type="button" class="group-toggle" data-group="${esc(group.issuer)}" aria-expanded="${open}"><span class="twist" aria-hidden="true">${open ? "▾" : "▸"}</span>${esc(group.issuer)} <span class="count">${group.upstreams.length}</span></button></th>${open ? S.egressors.map(() => "<td></td>").join("") : S.egressors.map((egressor) => summaryCell(egressor.id, group)).join("")}</tr>`
+    : "";
+  const rows = open ? group.upstreams.map((upstream) => `<tr><th scope="row">${upstreamTag(upstream.id)}</th>${S.egressors.map((egressor) => cell(egressor.id, upstream.id)).join("")}</tr>`).join("") : "";
+  return head + rows;
+}
+
+function matrixTable() {
+  if (S.egressors.length === 0) return '<p class="faint">No egressors yet.</p>';
+  return `<div class="matrix-wrap"><table class="matrix"><thead><tr><th scope="col">Upstream</th>${S.egressors.map((egressor) => `<th scope="col">${egressorTag(egressor.id)}</th>`).join("")}</tr></thead><tbody>${issuerGroups().map(groupRows).join("")}</tbody></table></div>`;
+}
+
+function bindMatrix(root) {
+  for (const button of $$(".cell[data-u]", root)) button.addEventListener("click", () => grantDrawer(button.dataset.e, button.dataset.u));
+  for (const button of $$("[data-group]", root)) button.addEventListener("click", () => {
+    const id = button.dataset.group;
+    if (openGroups.has(id)) openGroups.delete(id);
+    else openGroups.add(id);
+    root.innerHTML = matrixTable();
+    bindMatrix(root);
+  });
+}
+
+function upstreamCounters() {
+  const n = (u, pred) => Model.sum(S.requests.filter((r) => r.upstream === u && pred(r)));
+  const cellOf = (v, tone) => `<td class="r"${v && tone ? ` style="color:var(--${tone})"` : ""}>${v ? fmt.n(v) : '<span class="faint">·</span>'}</td>`;
+  return `<table><thead><tr><th>Upstream</th><th class="r">forward 2xx</th><th class="r">4xx</th><th class="r">5xx</th><th class="r">deny</th><th class="r">no-credential</th></tr></thead><tbody>${S.upstreams.map((u) => `<tr><td>${upstreamTag(u.id)}</td>${cellOf(n(u.id, (r) => r.outcome === "forward" && r.status.startsWith("2")))}${cellOf(n(u.id, (r) => r.outcome === "forward" && r.status.startsWith("4")))}${cellOf(n(u.id, (r) => r.outcome === "forward" && r.status.startsWith("5")), "danger")}${cellOf(n(u.id, (r) => r.outcome === "deny"), "warn")}${cellOf(n(u.id, (r) => r.outcome === "no-credential"), "danger")}</tr>`).join("")}</tbody></table>`;
+}
+
+const alertList = alerts();
+$("#content").innerHTML = `
+  <div class="page-head"><div class="grow"><h1>Overview</h1></div></div>
+  ${alertList ? `<div class="alerts">${alertList}</div>` : ""}
+  <div class="stats">
+    <div class="stat"><span class="eyebrow">Requests</span><span class="v">${fmt.n(total)}</span><span class="s">since restart</span></div>
+    <div class="stat"><span class="eyebrow">Forwarded</span><span class="v">${pct(by("forward"), total)}</span><span class="s">${fmt.n(by("forward"))} · outcome forward</span></div>
+    <div class="stat"><span class="eyebrow">Denied</span><span class="v">${fmt.n(by("deny"))}</span><span class="s">403 · outcome deny</span></div>
+    <div class="stat" data-tone="danger"><span class="eyebrow">No credential</span><span class="v">${fmt.n(by("no-credential"))}</span><span class="s">503 · outcome no-credential</span></div>
+    <div class="stat"><span class="eyebrow">Upstream 5xx</span><span class="v">${fmt.n(upstream5xx)}</span><span class="s">forwarded, status 5xx</span></div>
+  </div>
+  <section class="card" aria-labelledby="grants-h">
+    <div class="card-head"><h2 id="grants-h">Grants</h2><span class="grow"></span>${btn(`${icon("history")} Versions`, { cls: "ghost", attrs: "data-versions" })}</div>
+    <div class="legend-model">
+      <span class="item"><b>Row</b> upstream</span>
+      <span class="item"><b>Column</b> egressor</span>
+      <span class="item"><b>Cell</b> <span class="chip perm">R</span> permission · credential name only when it differs</span>
+      <span class="item"><span class="sw" style="background:var(--warn-soft);border-color:var(--warn)"></span>credential failing</span>
+      <span class="item"><span class="sw" style="background:var(--danger-soft);border-color:var(--danger)"></span>credential missing · 503</span>
+      <span class="item"><span class="sw" style="border-style:dashed"></span>no grant · +</span>
+    </div>
+    <div data-matrix>${S.egressors.length === 0 ? '<p class="faint">No egressors yet.</p>' : ""}</div>
+  </section>
+  <section class="card" aria-labelledby="up-h">
+    <div class="card-head"><h2 id="up-h">By upstream</h2><span class="dim small">since restart</span></div>
+    ${upstreamCounters()}
+  </section>`;
+
+function grantDrawer(egressor, upstreamId) {
+  const u = Model.upstream(upstreamId);
+  const g = Model.grant(egressor, upstreamId);
+  const rows = Model.requests({ egressor, upstream: upstreamId });
+  const count = (pred) => Model.sum(rows.filter(pred));
+  const fwd = (s) => count((r) => r.outcome === "forward" && r.status.startsWith(s));
+  const traffic = `<dl class="kv"><dt>forward</dt><dd class="num">${fmt.n(count((r) => r.outcome === "forward"))} <span class="dim small">(${fmt.n(fwd("2"))} 2xx · ${fmt.n(fwd("4"))} 4xx · ${fmt.n(fwd("5"))} 5xx)</span></dd>
+    <dt>deny · 403</dt><dd class="num">${fmt.n(count((r) => r.outcome === "deny"))}</dd><dt>no-credential · 503</dt><dd class="num">${fmt.n(count((r) => r.outcome === "no-credential"))}</dd></dl>`;
+  const permItems = u.permissions.map((p) => `<label class="perm-item"><span class="row"><input type="checkbox" data-perm="${esc(p)}"${g?.permissions.includes(p) ? " checked" : ""}><b>${esc(p)}</b></span></label>`).join("");
+  const choices = Model.credentialsFor(u).filter((c) => c.status !== "missing" || c.name === g?.credential);
+  const select = choices.length
+    ? `<select class="input mono" style="flex:1" aria-label="Credential" data-credential>${choices.map((c) => `<option value="${esc(c.name)}"${c.name === g?.credential ? " selected" : ""}>${esc(c.name)} · ${c.status}</option>`).join("")}</select>`
+    : `<span class="faint" style="flex:1">no ${esc(u.issuer)} credential</span>`;
+  const d = openDrawer(`<header><div class="grow"><span class="eyebrow">${g ? "Grant" : "No grant"}</span><h2 id="drawer-title">${esc(egressor)} → ${esc(upstreamId)}</h2></div>${closeBtn}</header><div class="body">
+    <section class="stack"><span class="eyebrow">Permissions</span><div class="perm-list">${permItems}</div></section>
+    <section class="stack"><span class="eyebrow">Credential</span><div class="row">${select}</div></section>
+    <section class="stack"><span class="eyebrow">Since restart</span>${traffic}</section>
+    <p class="err" data-err role="alert"></p>
+    <div class="row">${btn(g ? "Save" : "Grant", { cls: "primary", attrs: "data-save" })}${g ? btn("Revoke", { cls: "danger", attrs: "data-revoke" }) : ""}</div>
+  </div>`);
+  const change = async (edit) => {
+    const saved = await attempt(d, () => {
+      const grants = Model.grantsSection();
+      edit(grants);
+      return api("grants", { grants, before: Model.grantsSection() });
+    });
+    if (saved) reloadDone("Grants saved");
+  };
+  $("[data-save]", d).addEventListener("click", () => change((grants) => {
+    const held = $$("[data-perm]:checked", d).map((x) => x.dataset.perm);
+    const credential = $("[data-credential]", d)?.value;
+    if (!credential) throw new Error(`no ${u.issuer} credential exists`);
+    (grants[egressor] ??= {})[upstreamId] = { permissions: held, credential };
+  }));
+  $("[data-revoke]", d)?.addEventListener("click", () => change((grants) => { delete grants[egressor][upstreamId]; }));
+}
+
+function versionsDrawer() {
+  const d = openDrawer(`<header><div class="grow"><span class="eyebrow">Grants</span><h2 id="drawer-title">Last ${S.versions.length} replaced versions</h2></div>${closeBtn}</header><div class="body">
+    <p class="err" data-err role="alert"></p>
+    ${S.versions.length ? `<ol class="versions">${S.versions.map((file) => `<li><span class="grow"><b>${esc(fmt.version(file))}</b><br><span class="dim small mono">${esc(file)}</span></span>${btn("Restore", { cls: "sm", attrs: `data-restore="${esc(file)}"` })}</li>`).join("")}</ol>` : '<p class="faint">No grant has been replaced yet.</p>'}</div>`);
+  $$("[data-restore]", d).forEach((b) => b.addEventListener("click", () => {
+    const file = b.dataset.restore;
+    const m = openModal(`<h2 id="modal-title">Restore grants from ${esc(fmt.version(file))}?</h2><p class="dim">Every grant goes back to how it was at this version. Egressors and credentials stay as they are. Today's grants are saved as a version first, so you can undo this.</p><p class="err" data-err role="alert"></p>
+      <div class="actions"><button type="button" class="btn ghost" data-close>Cancel</button><button type="button" class="btn primary" data-go>Restore</button></div>`);
+    $("[data-go]", m).addEventListener("click", async () => { if (await attempt(m, () => api("restore", { version: file }))) reloadDone("Grants restored"); });
+  }));
+}
+
+const matrixHost = $("[data-matrix]");
+if (S.egressors.length) {
+  matrixHost.innerHTML = matrixTable();
+  bindMatrix(matrixHost);
+}
+$$("[data-grant-e]").forEach((b) => b.addEventListener("click", () => grantDrawer(b.dataset.grantE, b.dataset.grantU)));
+$("[data-versions]").addEventListener("click", versionsDrawer);
+</script>
+</body>
+</html>
