@@ -1,27 +1,31 @@
 const TAIL_MAX = 64 * 1024;
 const HEAD_MAX = 4 * 1024;
-const MODEL_MAX = 128;
 const PREFILTER = ["usage", "response.completed", "response.done"].map((word) => Buffer.from(word));
 const FINAL_MARKS = ["response.completed", "response.done"].map((word) => Buffer.from(word));
 const USAGE_KEY = Buffer.from('"usage":');
 
 const count = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
-const modelName = (value) => (typeof value === "string" && value !== "" ? value.slice(0, MODEL_MAX) : "unknown");
-
-/** Cost the reply reports: OpenCode Go's allowance when present, else OpenRouter's `cost`, else null. */
-function cost(usage) {
-  if (usage.opencode !== undefined && usage.opencode !== null) return count(usage.opencode.allowance) ?? null;
-  return count(usage.cost) ?? null;
+/**
+ * What a reply says it charged, each undefined when it says nothing: `allowance` is OpenCode Go's subscription allowance;
+ * `credit` is OpenRouter's `cost`, what its credits paid (on a BYOK request only its fee); `byok` is OpenRouter's
+ * `cost_details.upstream_inference_cost` on a BYOK request, what the provider charged the operator's own key.
+ */
+function charges(usage) {
+  if (usage.opencode !== undefined && usage.opencode !== null) return { allowance: count(usage.opencode.allowance) };
+  return { credit: count(usage.cost), byok: usage.is_byok === true ? count(usage.cost_details?.upstream_inference_cost) : undefined };
 }
 
+/** A result's charges, 0 where nothing was reported. */
+const charged = ({ credit, byok, allowance }) => ({ credit: credit ?? 0, byok: byok ?? 0, allowance: allowance ?? 0 });
+
 /** OpenAI-style usage (chat completions and Responses): input counts every input token, cached included. */
-function openai(usage, model) {
+function openai(usage) {
   if (usage === null || typeof usage !== "object") return null;
   const input = count(usage.prompt_tokens ?? usage.input_tokens);
   const output = count(usage.completion_tokens ?? usage.output_tokens);
   if (input === undefined || output === undefined) return null;
   const cached = count(usage.prompt_tokens_details?.cached_tokens ?? usage.input_tokens_details?.cached_tokens) ?? 0;
-  return { done: { model: modelName(model), input, cached, output, cost: cost(usage) } };
+  return { done: { input, cached, output, ...charged(charges(usage)) } };
 }
 
 /** The counts an Anthropic-shaped usage object carries; absent ones stay undefined so a cumulative delta can override a start. */
@@ -32,14 +36,14 @@ function anthropicCounts(usage) {
     read: count(usage.cache_read_input_tokens),
     creation: count(usage.cache_creation_input_tokens),
     output: count(usage.output_tokens),
-    cost: cost(usage),
+    ...charges(usage),
   };
 }
 
 /** Anthropic counts as a result: `input_tokens` excludes cache reads and writes, which are added back. Null while input or output is missing. */
-function anthropicResult(model, counts) {
+function anthropicResult(counts) {
   if (counts.input === undefined || counts.output === undefined) return null;
-  return { model: modelName(model), input: counts.input + (counts.read ?? 0) + (counts.creation ?? 0), cached: counts.read ?? 0, output: counts.output, cost: counts.cost ?? null };
+  return { input: counts.input + (counts.read ?? 0) + (counts.creation ?? 0), cached: counts.read ?? 0, output: counts.output, ...charged(counts) };
 }
 
 const present = (counts) => Object.fromEntries(Object.entries(counts).filter(([, value]) => value !== undefined && value !== null));
@@ -52,19 +56,19 @@ function facts(value) {
   if (value === null || typeof value !== "object") return null;
   if (value.type === "message_start") {
     const counts = anthropicCounts(value.message?.usage);
-    return counts && { start: { model: value.message.model, counts } };
+    return counts && { start: counts };
   }
   if (value.type === "message_delta") {
     const counts = anthropicCounts(value.usage);
     return counts && Object.keys(present(counts)).length > 0 ? { delta: present(counts) } : null;
   }
-  if (value.type === "response.completed" || value.type === "response.done") return openai(value.response?.usage, value.response?.model);
+  if (value.type === "response.completed" || value.type === "response.done") return openai(value.response?.usage);
   if (value.type === "message") {
     const counts = anthropicCounts(value.usage);
-    const whole = counts && anthropicResult(value.model, counts);
+    const whole = counts && anthropicResult(counts);
     return whole && { done: whole };
   }
-  return openai(value.usage, value.model);
+  return openai(value.usage);
 }
 
 function dataOf(frame) {
@@ -105,18 +109,16 @@ function objectAt(text) {
 /**
  * A final frame over the tail bound (Codex's `response.completed` carries the whole output). Only its first bytes and its
  * last `TAIL_MAX` survive: when the head shows a final frame, the usage is the object after the last `"usage":` in the
- * tail. The model is the one an earlier `response.created` named (Codex puts long `instructions` before `model`), else
- * the head's. Returns facts, null when the frame is not a final one, or throws when it is and cannot be read.
+ * tail. Returns facts, null when the frame is not a final one, or throws when it is and cannot be read.
  */
-function largeFrame(head, tail, known) {
+function largeFrame(head, tail) {
   if (!FINAL_MARKS.some((mark) => head.includes(mark))) return null;
   const at = tail.lastIndexOf(USAGE_KEY);
   if (at < 0) throw new Error("no usage in an oversized final frame");
   const after = tail.subarray(at + USAGE_KEY.length).toString("utf8");
   if (!after.trimStart().startsWith("{")) throw new Error("no usage object in an oversized final frame");
   const usage = JSON.parse(objectAt(after));
-  const quoted = /"model"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(head.toString("utf8"))?.[1];
-  const found = openai(usage, known ?? (quoted === undefined ? undefined : JSON.parse(quoted)));
+  const found = openai(usage);
   if (!found) throw new Error("unreadable usage in an oversized final frame");
   return found;
 }
@@ -124,7 +126,7 @@ function largeFrame(head, tail, known) {
 /**
  * Reads the usage out of one upstream reply and keeps none of its text. The reply is scanned as server-sent events
  * through a bounded tail with frames carried across chunks; a body that never forms a frame is parsed as one JSON
- * value at the end. `finish()` returns `{ model, input, cached, output, cost }`, or null when usage is unknown, never
+ * value at the end. `finish()` returns `{ input, cached, output, credit, byok, allowance }`, or null when usage is unknown, never
  * zeros. A parse failure on any frame that mentions usage makes the whole reply unknown. `push` never throws.
  */
 export function createScanner() {
@@ -135,7 +137,6 @@ export function createScanner() {
   let done = null;
   let start = null;
   let delta = {};
-  let model;
 
   function note(found) {
     matched = true;
@@ -150,7 +151,6 @@ export function createScanner() {
     if (data === "" || data === "[DONE]") return;
     try {
       const value = JSON.parse(data);
-      if (typeof value?.response?.model === "string") model = value.response.model;
       const found = facts(value);
       if (found) note(found);
     } catch {
@@ -160,7 +160,7 @@ export function createScanner() {
 
   function large(first, last) {
     try {
-      const found = largeFrame(first, last, model);
+      const found = largeFrame(first, last);
       if (found) note(found);
     } catch {
       bad = true;
@@ -204,7 +204,7 @@ export function createScanner() {
       if (bad) return null;
       if (done) return done;
       if (!start) return null;
-      return anthropicResult(start.model, { ...present(start.counts), ...delta });
+      return anthropicResult({ ...present(start), ...delta });
     },
   };
 }

@@ -9,7 +9,7 @@ import { forward } from "./forward.mjs";
 import { credentialSource, reason, tokenOf } from "./credentials.mjs";
 import { errorCode } from "./kit.mjs";
 import { authorize, target } from "./request.mjs";
-import { routesFor, snapshot } from "./snapshot.mjs";
+import { routesFor } from "./snapshot.mjs";
 import { openLogSink } from "./logsink.mjs";
 import { Metrics } from "./metrics.mjs";
 import { createOAuth } from "./oauth.mjs";
@@ -36,33 +36,50 @@ function logLine(log, entry) {
   log(JSON.stringify({ ts: new Date().toISOString(), ...entry }));
 }
 
-/**
- * Every request-handling branch below reports through one `note(entry)` built per request in `listen()`: it writes
- * the JSON log line and, from the same fields, the request counter and latency histogram. Labels are `egressor`
- * (a known id or "none"), `upstream` (an upstream id, or "none"), `outcome` (forward, deny, bad, list,
- * unauthenticated, no-upgrade, no-credential, error) and `status` -- all bounded enums, never a raw URL or header.
- */
+const elapsedMs = (started) => Number(process.hrtime.bigint() - started) / 1e6;
+const elapsedSec = (started) => Number(process.hrtime.bigint() - started) / 1e9;
+
+/** `note(entry)` logs one JSON line and updates the request counter and latency histogram. Labels stay bounded. */
 function recordRequest(metrics, seconds, entry) {
   metrics.requests.inc({ egressor: entry.egressor ?? "none", upstream: entry.upstream ?? "none", outcome: entry.outcome, status: String(entry.status) });
   metrics.latency.observe({ upstream: entry.upstream ?? "none" }, seconds);
 }
 
 function buildMetrics(store, usage) {
+  const inflight = new Map();
   const metrics = new Metrics();
-  metrics.requests = metrics.counter("egress_requests_total", "Router requests by egressor, upstream, outcome and upstream-facing status");
-  metrics.latency = metrics.histogram("egress_request_duration_seconds", "Time from receiving a request to writing its response headers, by upstream");
-  metrics.oauthRefresh = metrics.counter("egress_oauth_refresh_total", "OAuth refresh attempts by credential and outcome (success, failure)");
-  metrics.collect("egress_credential_missing", "1 for each credential a grant names that the state does not hold", "gauge", () =>
+  metrics.requests = metrics.counter("egress_requests_total", "Requests by egressor, upstream, outcome, status");
+  metrics.latency = metrics.histogram("egress_request_duration_seconds", "Request to upstream headers (or non-forward finish), by upstream");
+  metrics.phases = metrics.histogram("egress_phase_duration_seconds", "Forward phases credential|upstream|ttft, by upstream");
+  metrics.oauthRefresh = metrics.counter("egress_oauth_refresh_total", "OAuth refresh by credential and outcome");
+  metrics.tokens = metrics.counter("egress_tokens_total", "Tapped tokens by egressor, upstream, direction");
+  metrics.cost = metrics.counter("egress_cost_total", "Dollars tapped inference replies report, by egressor, upstream and kind: credit (OpenRouter credits paid) or byok (charged to the operator's own provider key)");
+  metrics.allowance = metrics.counter("egress_allowance_total", "Subscription allowance tapped inference replies report used, by egressor and upstream");
+  metrics.usageUnknown = metrics.counter("egress_usage_unknown_total", "Unparseable tapped inference replies, by upstream");
+  metrics.inflight = {
+    inc(upstream) {
+      inflight.set(upstream, (inflight.get(upstream) ?? 0) + 1);
+    },
+    dec(upstream) {
+      const next = (inflight.get(upstream) ?? 0) - 1;
+      if (next <= 0) inflight.delete(upstream);
+      else inflight.set(upstream, next);
+    },
+  };
+  metrics.collect("egress_inflight", "Open forwards by upstream", "gauge", () =>
+    [...inflight].map(([upstream, value]) => ({ labels: { upstream }, value })),
+  );
+  metrics.collect("egress_credential_missing", "1 when a grant names a missing credential", "gauge", () =>
     missingCredentials(store.get()).map((credential) => ({ labels: { credential }, value: 1 })),
   );
-  metrics.collect("egress_state_save_failures_total", "Saves of the state file that failed since the router started", "counter", () => [
+  metrics.collect("egress_state_save_failures_total", "Failed state saves since start", "counter", () => [
     { labels: {}, value: store.failedSaves() },
   ]);
-  metrics.collect("egress_usage_save_failures_total", "Saves of the usage file that failed since the router started", "counter", () => [
+  metrics.collect("egress_usage_save_failures_total", "Failed usage saves since start", "counter", () => [
     { labels: {}, value: usage.failedSaves() },
   ]);
-  metrics.collect("egress_credential_headroom", "Latest subscription headroom a credential's upstream reported, as percent used (0 to 100), by window", "gauge", () =>
-    usage.credentials().flatMap(({ credential, windows = {} }) => Object.entries(windows).map(([window, value]) => ({ labels: { credential, window }, value }))),
+  metrics.collect("egress_credential_headroom", "Subscription percent used by credential and window", "gauge", () =>
+    usage.credentials().flatMap(({ credential, windows = {} }) => Object.entries(windows).map(([window, { used }]) => ({ labels: { credential, window }, value: used }))),
   );
   return metrics;
 }
@@ -90,17 +107,37 @@ function writeSocket(socket, status, reason) {
   socket.end(lines.join("\r\n") + body);
 }
 
-/** Pipes the reply to the client. With `onUsage`, the reply is then also scanned for usage (see `usage-tap.mjs`). */
-function pipeWeb(body, res, onUsage) {
+/** Pipes the reply to the client; optional onUsage / onFirstByte / onEnd (once). */
+function pipeWeb(body, res, { onUsage, onFirstByte, onEnd } = {}) {
+  let ended = false;
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    onEnd?.();
+  };
   if (!body) {
     onUsage?.(null);
     res.end();
+    finish();
     return;
   }
   const stream = Readable.fromWeb(body);
-  stream.on("error", () => res.destroy());
+  let first = true;
+  stream.on("data", () => {
+    if (!first) return;
+    first = false;
+    onFirstByte?.();
+  });
+  stream.on("error", () => {
+    finish();
+    res.destroy();
+  });
+  stream.on("end", finish);
   res.on("error", () => stream.destroy());
-  res.on("close", () => stream.destroy());
+  res.on("close", () => {
+    stream.destroy();
+    finish();
+  });
   stream.pipe(res);
   if (onUsage) tap(stream, onUsage);
 }
@@ -123,7 +160,7 @@ function writeJson(res, status, value) {
   res.end(body);
 }
 
-async function onForward(req, res, egressor, decision, { store, values, fetchImpl, note, usage }) {
+async function onForward(req, res, egressor, decision, { store, values, fetchImpl, note, usage, metrics }) {
   const upstream = decision.upstream.id;
   if (store.get().credentials[decision.credential]?.kind === "oauth" && req.headers.upgrade !== undefined) {
     req.resume();
@@ -131,30 +168,91 @@ async function onForward(req, res, egressor, decision, { store, values, fetchImp
     writeText(res, 501, "Upgrade not supported");
     return;
   }
+  const credentialStarted = process.hrtime.bigint();
   let value;
   try {
     value = await values.value(decision.credential);
   } catch (err) {
+    metrics.phases.observe({ upstream, phase: "credential" }, elapsedSec(credentialStarted));
     req.resume();
-    note({ egressor, via: "origin", upstream, credential: decision.credential, outcome: "no-credential", status: 503, error: reason(err) });
+    note({
+      egressor,
+      via: "origin",
+      upstream,
+      credential: decision.credential,
+      outcome: "no-credential",
+      status: 503,
+      ms_credential: Math.round(elapsedMs(credentialStarted)),
+      error: reason(err),
+    });
     writeText(res, 503, "Credential unavailable");
     return;
   }
+  const credentialSec = elapsedSec(credentialStarted);
+  metrics.inflight.inc(upstream);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    metrics.inflight.dec(upstream);
+  };
+  const upstreamStarted = process.hrtime.bigint();
   try {
     const response = await forward(target(decision, value), { method: req.method ?? "GET", headers: req.headers, body: req }, fetchImpl);
-    note({ egressor, via: "origin", upstream, outcome: "forward", status: response.status });
+    const headersAt = process.hrtime.bigint();
+    const upstreamSec = elapsedSec(upstreamStarted);
+    metrics.phases.observe({ upstream, phase: "credential" }, credentialSec);
+    metrics.phases.observe({ upstream, phase: "upstream" }, upstreamSec);
+    note({
+      egressor,
+      via: "origin",
+      upstream,
+      outcome: "forward",
+      status: response.status,
+      ms_credential: Math.round(credentialSec * 1e3),
+      ms_upstream: Math.round(upstreamSec * 1e3),
+    });
     // A reply to a token since replaced, refreshed or deleted says nothing about the credential as it is now.
     const held = store.get().credentials[decision.credential];
-    if (held && tokenOf(held) === value.token) usage.reply(decision.credential, response.status, response.headers, decision.upstream.headroom);
-    const onUsage = tapped(req, decision, response) ? (result) => usage.record(egressor, upstream, result) : undefined;
+    if (held && tokenOf(held) === value.token) usage.reply(decision.credential, response.status, decision.upstream.headroom?.(response.headers) ?? {});
+    const onUsage = tapped(req, decision, response)
+      ? (result) => {
+          if (result === null) {
+            metrics.usageUnknown.inc({ upstream });
+            return;
+          }
+          usage.record(egressor, upstream, result);
+          for (const direction of ["input", "cached", "output"]) metrics.tokens.inc({ egressor, upstream, direction }, result[direction]);
+          for (const kind of ["credit", "byok"]) if (result[kind] > 0) metrics.cost.inc({ egressor, upstream, kind }, result[kind]);
+          if (result.allowance > 0) metrics.allowance.inc({ egressor, upstream }, result.allowance);
+        }
+      : undefined;
     if (res.destroyed) {
       onUsage?.(null);
+      release();
       return;
     }
     res.writeHead(response.status, response.headers);
-    pipeWeb(response.body, res, onUsage);
+    pipeWeb(response.body, res, {
+      onUsage,
+      onFirstByte: () => metrics.phases.observe({ upstream, phase: "ttft" }, elapsedSec(headersAt)),
+      onEnd: release,
+    });
   } catch (err) {
-    note({ egressor, via: "origin", upstream, outcome: "forward", status: 502, error: errorCode(err) });
+    const upstreamSec = elapsedSec(upstreamStarted);
+    metrics.phases.observe({ upstream, phase: "credential" }, credentialSec);
+    metrics.phases.observe({ upstream, phase: "upstream" }, upstreamSec);
+    note({
+      egressor,
+      via: "origin",
+      upstream,
+      outcome: "forward",
+      status: 502,
+      ms_credential: Math.round(credentialSec * 1e3),
+      ms_upstream: Math.round(upstreamSec * 1e3),
+      error: errorCode(err),
+    });
+    release();
     if (!res.headersSent) writeText(res, 502, "Bad Gateway");
     else res.destroy();
   }
@@ -174,7 +272,7 @@ async function onOrigin(req, res, context) {
   }
   if (req.method === "GET" && req.url === "/routes") {
     req.resume();
-    const routes = routesFor(snapshot(state, { metrics, usage, oauth }), egressor);
+    const routes = routesFor(state, egressor);
     note({ egressor, via: "origin", upstream: "none", outcome: "list", status: 200 });
     writeJson(res, 200, { egressor, routes });
     return;
@@ -231,7 +329,7 @@ export async function listen(store, options = {}) {
     ...options.oauth,
   });
   const values = credentialSource(store, oauth);
-  const { onConsole, close: closeConsole } = await createConsole({ store, oauth, values, metrics, usage, log, fetch: fetchImpl, publicOrigin: options.publicOrigin, logins: options.logins });
+  const { onConsole, close: closeConsole } = await createConsole({ store, oauth, values, usage, log, fetch: fetchImpl, publicOrigin: options.publicOrigin, logins: options.logins });
   const server = createServer((req, res) => {
     if ((req.method === "GET" || req.method === "HEAD") && (req.url === "/" || req.url?.startsWith("/?"))) {
       res.writeHead(302, { location: "/console/", "cache-control": "no-store" });

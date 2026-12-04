@@ -8,7 +8,7 @@ import { snapshot } from "./snapshot.mjs";
 
 const MAX_BODY = 1_000_000;
 const PAGES = new URL("./console/", import.meta.url);
-const HOME = "overview.html";
+const HOME = "access.html";
 const LOGIN = "login.html";
 const SNAPSHOT = "snapshot.js";
 const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
@@ -52,7 +52,7 @@ async function loadPages() {
  * listener hands it every URL starting with `/console`, and it never touches egressor auth or the request counters.
  * Pages and `POST /console/api` need the cookie, except the login page, its two assets and the `password` and `login` ops.
  */
-export async function createConsole({ store, oauth, values, metrics, usage, log, fetch, publicOrigin, logins: loginOptions }) {
+export async function createConsole({ store, oauth, values, usage, log, fetch, publicOrigin, logins: loginOptions }) {
   const pages = await loadPages();
   const passwords = createPasswords(store.dir);
   const versions = openGrantVersions(store.dir);
@@ -98,7 +98,8 @@ export async function createConsole({ store, oauth, values, metrics, usage, log,
   }
 
   async function snapshotScript() {
-    const view = { ...snapshot(store.get(), { metrics, usage, oauth }), versions: await versions.list() };
+    const files = await versions.list();
+    const view = { ...snapshot(store.get(), { usage, oauth }), versions: await Promise.all(files.map(async (file) => ({ file, grants: await versions.read(file) }))) };
     return `window.SNAPSHOT=${JSON.stringify(view)};\n`;
   }
 

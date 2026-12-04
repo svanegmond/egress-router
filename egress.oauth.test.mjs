@@ -6,7 +6,7 @@ import { dirname } from "node:path";
 import test from "node:test";
 import { authenticate } from "./auth.mjs";
 import { CredentialMissing, credentialSource } from "./credentials.mjs";
-import { createOAuth } from "./oauth.mjs";
+import { createOAuth, jwtAccountId } from "./oauth.mjs";
 import { listen } from "./server.mjs";
 import { createUsage } from "./usage.mjs";
 import { createStateStore, validate } from "./state.mjs";
@@ -26,7 +26,7 @@ const fresh = () => Date.now() + 3_600_000;
 /** The Codex and Claude logins the router tests use, then `edit(state)`. */
 const logins = (edit = () => {}) => (state) => {
   state.credentials.codex = login("openai", { access: jwt("acct-9"), refresh: REFRESH, accountId: "acct-9" });
-  state.credentials.claude = login("anthropic", { access: "sk-ant-oat-real-token", refresh: "r" });
+  state.credentials.claude = login("anthropic", { access: "sk-ant-oat-test-token", refresh: "r" });
   edit(state);
 };
 
@@ -223,9 +223,9 @@ test("GET /routes lists only granted upstream ids, prefixes and permissions, nev
         { id: "opencode-go", prefix: "/opencode-go", permissions: ["use"] },
       ],
     });
-    const laneway = await (await fetch(`${h.base}/routes`, { headers: { authorization: `Bearer ${EGRESSOR_KEYS.laneway}` } })).json();
-    assert.deepEqual(laneway, {
-      egressor: "laneway",
+    const work = await (await fetch(`${h.base}/routes`, { headers: { authorization: `Bearer ${EGRESSOR_KEYS.work}` } })).json();
+    assert.deepEqual(work, {
+      egressor: "work",
       routes: [
         { id: "openrouter", prefix: "/openrouter", permissions: ["use"] },
         { id: "google-gmail", prefix: "/google-gmail", permissions: ["read", "label", "drafts"] },
@@ -238,7 +238,7 @@ test("GET /routes lists only granted upstream ids, prefixes and permissions, nev
     const other = await (await fetch(`${h.base}/routes`, { headers: { authorization: `Bearer ${EGRESSOR_KEYS.steve}` } })).json();
     assert.deepEqual(other.routes, [{ id: "openrouter", prefix: "/openrouter", permissions: ["use"] }]);
     const text = JSON.stringify([mine, other, h.lines]);
-    for (const secret of [...Object.values(EGRESSOR_KEYS), ...Object.values(KEYS), ACCESS, REFRESH, "sk-ant-oat-real-token"]) {
+    for (const secret of [...Object.values(EGRESSOR_KEYS), ...Object.values(KEYS), ACCESS, REFRESH, "sk-ant-oat-test-token"]) {
       assert.equal(text.includes(secret), false);
     }
     const anon = await new Promise((resolve, reject) => {
@@ -295,7 +295,7 @@ test("anthropic sends the stored OAuth bearer and drops the client key", async (
     });
     assert.equal(res.status, 200);
     assert.equal(seen.url, "https://api.anthropic.com/v1/messages");
-    assert.equal(seen.headers.authorization, "Bearer sk-ant-oat-real-token");
+    assert.equal(seen.headers.authorization, "Bearer sk-ant-oat-test-token");
     assert.equal(seen.headers["x-app"], "cli");
     assert.equal(seen.headers["anthropic-beta"], "oauth-2025-04-20");
   } finally {
@@ -467,8 +467,8 @@ test("a missing credential returns 503 naming the reason, without touching upstr
 const BAD_REFRESHES = {
   "a network failure": { reply: () => { throw new TypeError("fetch failed"); }, reason: /refresh unreachable/ },
   "a 5xx": { reply: () => new Response("boom", { status: 502 }), reason: /refresh rejected 502/ },
-  "a non-JSON 200": { reply: () => new Response("<html>oops</html>", { status: 200 }), reason: /refresh response malformed/ },
-  "a 200 without a rotated refresh token": { reply: () => Response.json({ access_token: "x", expires_in: 3600 }), reason: /refresh response malformed/ },
+  "a non-JSON 200": { reply: () => new Response("<html>secret-provider-body</html>", { status: 200 }), reason: /refresh response malformed: non-JSON/ },
+  "a 200 without a rotated refresh token": { reply: () => Response.json({ access_token: "secret-access-x", expires_in: 3600 }), reason: /refresh response malformed: missing refresh_token/ },
 };
 const REFRESH_ROUTES = [
   ["claude", "anthropic", "/anthropic/v1/messages", "platform.claude.com"],
@@ -496,6 +496,7 @@ for (const [credential, issuer, path, tokenHost] of REFRESH_ROUTES) {
         const response = await raw(server.port, [`POST ${path} HTTP/1.1`, "Host: x", `Authorization: Bearer ${EGRESSOR_KEYS.unlimiter}`, "Content-Length: 0"]);
         assert.equal(status(response), 503, name);
         assert.match(lines.join(""), reason);
+        assert.doesNotMatch(lines.join(""), /secret-provider-body|secret-access-x/);
         assert.deepEqual(calls.filter((url) => !url.includes(tokenHost)), [], "no API request without a credential");
         assert.ok(calls.length >= 1, "the refresh was attempted");
         assert.deepEqual((await saved(file)).credentials[credential], stored);
@@ -505,6 +506,15 @@ for (const [credential, issuer, path, tokenHost] of REFRESH_ROUTES) {
     });
   }
 }
+
+test("jwtAccountId extracts chatgpt_account_id from a JWT and returns undefined for opaque or malformed tokens", () => {
+  assert.equal(jwtAccountId(jwt("acct-42")), "acct-42");
+  assert.equal(jwtAccountId("opaque-token"), undefined);
+  assert.equal(jwtAccountId("two.parts"), undefined);
+  assert.equal(jwtAccountId("a.not-json-payload.c"), undefined);
+  assert.equal(jwtAccountId(""), undefined);
+  assert.equal(jwtAccountId(undefined), undefined);
+});
 
 test("without a stored account id a client-supplied chatgpt-account-id is still dropped", async () => {
   const h = await rawHarness((state) => { state.credentials.codex = login("openai", { access: "opaque-token", refresh: REFRESH }); });

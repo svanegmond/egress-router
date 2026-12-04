@@ -140,7 +140,7 @@ test("a login the provider rejects is used up, stores nothing and shows no provi
 test("a Google callback uses the issuer client, saves a credential without client fields, and redirects with a safe result", async () => {
   const { time, now } = clock();
   const stub = providers({ [GOOGLE_TOKEN]: () => reply({ access_token: "g-access", refresh_token: "g-refresh", expires_in: 3000, scope: GOOGLE_SCOPES.join(" ") }) });
-  const router = await start({ upstream: stub.upstream, options: { publicOrigin: "https://egress.tinyplanet.ca", logins: { now }, oauth: { now } } });
+  const router = await start({ upstream: stub.upstream, options: { publicOrigin: "https://egress.example.com", logins: { now }, oauth: { now } } });
   try {
     const cookie = await router.signIn();
     const started = (await router.act(cookie, { op: "login-start", name: "google-new", issuer: "google" })).body;
@@ -149,7 +149,7 @@ test("a Google callback uses the issuer client, saves a credential without clien
     assert.equal(url.origin + url.pathname, "https://accounts.google.com/o/oauth2/v2/auth");
     assert.deepEqual(
       { client: url.searchParams.get("client_id"), redirect: url.searchParams.get("redirect_uri"), prompt: url.searchParams.get("prompt"), access: url.searchParams.get("access_type"), scope: url.searchParams.get("scope") },
-      { client: "client-id", redirect: "https://egress.tinyplanet.ca/console/oauth/callback", prompt: "consent", access: "offline", scope: GOOGLE_SCOPES.join(" ") },
+      { client: "client-id", redirect: "https://egress.example.com/console/oauth/callback", prompt: "consent", access: "offline", scope: GOOGLE_SCOPES.join(" ") },
     );
     const state = url.searchParams.get("state");
     assert.ok(state);
@@ -161,9 +161,9 @@ test("a Google callback uses the issuer client, saves a credential without clien
       code: "g-code",
       client_id: "client-id",
       client_secret: "client-secret-value",
-      redirect_uri: "https://egress.tinyplanet.ca/console/oauth/callback",
+      redirect_uri: "https://egress.example.com/console/oauth/callback",
     });
-    const stored = router.store.get().credentials["google-laneway"];
+    const stored = router.store.get().credentials["google-work"];
     assert.deepEqual(router.store.get().credentials["google-new"], { kind: "oauth", issuer: "google", access: "g-access", refresh: "g-refresh", expires: time.at + 3_000_000 });
     assert.deepEqual(router.store.get().googleClient, { clientId: "client-id", clientSecret: "client-secret-value" });
     assert.equal(stored.clientId, undefined);
@@ -178,7 +178,7 @@ test("a Google callback uses the issuer client, saves a credential without clien
 test("Google callback state is cookie-bound, expires, and is single-use", async () => {
   const { time, now } = clock();
   const stub = providers({ [GOOGLE_TOKEN]: () => reply({ access_token: "g", refresh_token: "r", expires_in: 3000, scope: GOOGLE_SCOPES.join(" ") }) });
-  const router = await start({ upstream: stub.upstream, options: { publicOrigin: "https://egress.tinyplanet.ca", logins: { now, ttlMs: 60_000 }, oauth: { now } } });
+  const router = await start({ upstream: stub.upstream, options: { publicOrigin: "https://egress.example.com", logins: { now, ttlMs: 60_000 }, oauth: { now } } });
   try {
     const cookie = await router.signIn();
     const begin = async (name) => {
@@ -208,9 +208,9 @@ test("Google callback state is cookie-bound, expires, and is single-use", async 
 });
 
 test("one googleClient starts later credential logins, and public origin must be an https origin only", async () => {
-  const originError = "Google login is unavailable: set EGRESS_PUBLIC_ORIGIN to the router's public origin, for example https://egress.tinyplanet.ca";
-  const callbackFor = "https://egress.tinyplanet.ca/console/oauth/callback";
-  const router = await start({ options: { publicOrigin: "https://egress.tinyplanet.ca" } });
+  const originError = "Google login is unavailable: set EGRESS_PUBLIC_ORIGIN to the router's public origin, for example https://egress.example.com";
+  const callbackFor = "https://egress.example.com/console/oauth/callback";
+  const router = await start({ options: { publicOrigin: "https://egress.example.com" } });
   try {
     const cookie = await router.signIn();
     for (const name of ["google-first", "google-second"]) {
@@ -221,7 +221,7 @@ test("one googleClient starts later credential logins, and public origin must be
   } finally {
     await router.server.close();
   }
-  for (const publicOrigin of [undefined, "http://egress.tinyplanet.ca", "https://egress.tinyplanet.ca/path", "not-a-url"]) {
+  for (const publicOrigin of [undefined, "http://egress.example.com", "https://egress.example.com/path", "not-a-url"]) {
     const bad = await start(publicOrigin === undefined ? {} : { options: { publicOrigin } });
     try {
       const cookie = await bad.signIn();
@@ -334,7 +334,7 @@ test("a login is refused before the provider is asked when its name is bad or ta
     [OPENAI_USER_CODE]: () => reply({ device_auth_id: "dev-4", user_code: "AAAA-1111", interval: 0 }),
     [OPENAI_POLL]: () => reply({}, 404),
   });
-  const router = await start({ upstream: stub.upstream, options: { publicOrigin: "https://egress.tinyplanet.ca", logins: { sleeper: () => new Promise(() => {}) } } });
+  const router = await start({ upstream: stub.upstream, options: { publicOrigin: "https://egress.example.com", logins: { sleeper: () => new Promise(() => {}) } } });
   try {
     const cookie = await router.signIn();
     for (const [name, issuer] of [["Bad Name", "anthropic"], ["openrouter-steve", "anthropic"], ["claude", "google"], ["claude", "nonsense"]]) {

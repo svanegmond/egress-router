@@ -1,4 +1,7 @@
-*
-!*.mjs
+.git
+node_modules
+test
 *.test.mjs
-!console/**
+AGENTS.md
+README.md
+RELEASE_NOTES.md

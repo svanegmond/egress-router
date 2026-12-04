@@ -1,10 +1,12 @@
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-const VERSION = 3;
+const VERSION = 5;
 const KEEP_DAYS = 90;
 const SAVE_EVERY_MS = 10 * 60_000;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const COUNTS = ["input", "cached", "credit", "byok", "allowance"];
+const FIELDS = ["day", "egressor", "upstream", ...COUNTS];
 
 const pad = (value) => String(value).padStart(2, "0");
 /** The calendar day of `date` in the host's local time zone (compose sets `TZ`). */
@@ -17,9 +19,9 @@ function validRow(row) {
     row !== null &&
     typeof row === "object" &&
     DAY.test(row.day) &&
-    ["egressor", "upstream", "model"].every((field) => typeof row[field] === "string") &&
-    ["requests", "input", "cached", "output"].every((field) => number(row[field])) &&
-    (row.cost === null || number(row.cost))
+    Object.keys(row).length === FIELDS.length &&
+    ["egressor", "upstream"].every((field) => typeof row[field] === "string") &&
+    COUNTS.every((field) => number(row[field]))
   );
 }
 
@@ -37,29 +39,31 @@ function validCredential(record) {
     (record.renewed === undefined || isoTime(record.renewed)) &&
     (record.windows === undefined) === (record.windowsAt === undefined) &&
     (record.windowsAt === undefined || isoTime(record.windowsAt)) &&
-    (record.windows === undefined ||
-      (plainObject(record.windows) && Object.keys(record.windows).length > 0 && Object.values(record.windows).every((value) => typeof value === "number" && Number.isFinite(value))))
+    (record.windows === undefined || (plainObject(record.windows) && Object.keys(record.windows).length > 0 && Object.values(record.windows).every(validWindow)))
   );
 }
 
-const keyOf = (row) => JSON.stringify([row.day, row.egressor, row.upstream, row.model]);
-
-/** `headers` is a bag of lower-case header names; returns the percent used of each window `headroom.headers` maps to a header with a finite number, times `headroom.scale`. */
-function readWindows(headers, { headers: names = {}, scale = 1 } = {}) {
-  const windows = {};
-  for (const [window, header] of Object.entries(names)) {
-    const raw = headers[header];
-    if (typeof raw !== "string" || raw.trim() === "") continue;
-    const value = Number(raw) * scale;
-    if (Number.isFinite(value) && value >= 0) windows[window] = Math.round(value * 1e6) / 1e6;
-  }
-  return windows;
+function validWindow(entry) {
+  return (
+    plainObject(entry) &&
+    Object.keys(entry).every((field) => ["used", "seconds", "resetsAt"].includes(field)) &&
+    typeof entry.used === "number" && Number.isFinite(entry.used) && entry.used >= 0 &&
+    typeof entry.seconds === "number" && Number.isFinite(entry.seconds) && entry.seconds > 0 &&
+    (entry.resetsAt === undefined || isoTime(entry.resetsAt))
+  );
 }
 
+/** A window map with each `resetsAt` passed through `convert` (ISO in the file, epoch ms in memory). */
+const mapWindows = (windows, convert) =>
+  Object.fromEntries(Object.entries(windows).map(([name, { resetsAt, ...entry }]) => [name, { ...entry, ...(resetsAt !== undefined && { resetsAt: convert(resetsAt) }) }]));
+
+const keyOf = (row) => JSON.stringify([row.day, row.egressor, row.upstream]);
+
 /**
- * What the router has counted: one row per (day, egressor, upstream, model), and what it has seen of each credential
+ * What the router has counted: one row per (day, egressor, upstream) of input and cached tokens and what was charged
+ * (`credit`, `byok` and `allowance`, see `usage-tap.mjs`), and what it has seen of each credential
  * (`{ credential, status?, at?, renewed?, windows?, windowsAt? }`, times ISO): the status and time of the latest reply forwarded
- * with it, the time of its last renewal and its latest subscription headroom, dated by `windowsAt` (the last reply that carried any). A field is absent until observed.
+ * with it, the time of its last renewal and its latest subscription windows (`{ <name>: { used, seconds, resetsAt? } }`, see `windows.mjs`), dated by `windowsAt` (the last reply that carried any). A field is absent until observed.
  * Both are kept in memory and saved to `file` (when there is one) every ten minutes by an unref'd timer and on
  * `save()`; usage is disposable, so a bad or foreign file starts empty. Neither ever holds a prompt, a reply or a
  * credential.
@@ -69,13 +73,13 @@ export function createUsage({ file, rows = [], credentials: held = [], now = () 
   const seen = new Map(
     held.map(({ credential, status, at, renewed, windows, windowsAt }) => [
       credential,
-      { ...(status !== undefined && { status, at: Date.parse(at) }), ...(renewed !== undefined && { renewed: Date.parse(renewed) }), ...(windows && { windows: { ...windows }, windowsAt: Date.parse(windowsAt) }) },
+      { ...(status !== undefined && { status, at: Date.parse(at) }), ...(renewed !== undefined && { renewed: Date.parse(renewed) }), ...(windows && { windows: mapWindows(windows, Date.parse), windowsAt: Date.parse(windowsAt) }) },
     ]),
   );
   const iso = ({ status, at, renewed, windows, windowsAt }) => ({
     ...(status !== undefined && { status, at: new Date(at).toISOString() }),
     ...(renewed !== undefined && { renewed: new Date(renewed).toISOString() }),
-    ...(windows && { windows: { ...windows }, windowsAt: new Date(windowsAt).toISOString() }),
+    ...(windows && { windows: mapWindows(windows, (ms) => new Date(ms).toISOString()), windowsAt: new Date(windowsAt).toISOString() }),
   });
   let failed = 0;
   let sequence = 0;
@@ -105,29 +109,34 @@ export function createUsage({ file, rows = [], credentials: held = [], now = () 
 
   const usage = {
     rows: () => [...table.values()].map((row) => ({ ...row })),
+    /** The router's local calendar day, the `day` today's rows carry. */
+    today: () => dayOf(now()),
     failedSaves: () => failed,
 
-    /** Counts one inference reply: `result` is the tap's `{ model, input, cached, output, cost }`, or null when unknown. */
+    /** Adds one tapped inference reply, the tap's `{ input, cached, output, credit, byok, allowance }`, to today's row. */
     record(egressor, upstream, result) {
-      const model = result?.model ?? "unknown";
-      const row = { day: dayOf(now()), egressor, upstream, model, requests: 0, input: 0, cached: 0, output: 0, cost: null };
+      const row = { day: dayOf(now()), egressor, upstream, ...Object.fromEntries(COUNTS.map((field) => [field, 0])) };
       const key = keyOf(row);
       const entry = table.get(key) ?? row;
       table.set(key, entry);
-      entry.requests += 1;
-      if (!result) return;
-      entry.input += result.input;
-      entry.cached += result.cached;
-      entry.output += result.output;
-      if (result.cost !== null) entry.cost = (entry.cost ?? 0) + result.cost;
+      for (const field of COUNTS) entry[field] += result[field];
     },
 
-    /** Keeps what a reply showed of its credential: its status and time, and its windows in percent used: the `headroom` headers read, then `body` (windows a check read from its reply body) over them. */
-    reply(credential, status, headers, headroom, body = {}) {
-      const windows = { ...readWindows(headers, headroom), ...body };
+    /**
+     * Keeps what a reply showed of its credential: its status and time, and the subscription windows it reported (see
+     * `windows.mjs`, resets in epoch ms). A window reported without a reset keeps the reset held for it while that reset is
+     * still ahead: the period it names has not ended.
+     */
+    reply(credential, status, windows = {}) {
       const held = seen.get(credential) ?? {};
       const at = now().getTime();
-      seen.set(credential, { ...held, status, at, ...(Object.keys(windows).length > 0 && { windows: { ...held.windows, ...windows }, windowsAt: at }) });
+      if (Object.keys(windows).length === 0) return void seen.set(credential, { ...held, status, at });
+      const merged = { ...held.windows };
+      for (const [name, entry] of Object.entries(windows)) {
+        const kept = held.windows?.[name]?.resetsAt;
+        merged[name] = entry.resetsAt === undefined && kept > at ? { ...entry, resetsAt: kept } : entry;
+      }
+      seen.set(credential, { ...held, status, at, windows: merged, windowsAt: at });
     },
 
     /** Keeps the time a credential was last renewed: an OAuth refresh that succeeded or a console login that completed. */

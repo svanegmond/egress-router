@@ -53,12 +53,12 @@ export function createCheck({ store, values, usage, fetch = globalThis.fetch }) 
     } catch (error) {
       return { error: error?.name === "TimeoutError" ? "timed out" : "upstream unreachable" };
     }
-    let windows;
+    let windows = {};
     if (spec.windows && res.ok) windows = spec.windows(await readJson(res));
     else await res.body?.cancel().catch(() => {});
     // A reply to a token since replaced, refreshed or deleted says nothing about the credential as it is now.
     const held = store.get().credentials[name];
-    if (held && tokenOf(held) === value.token) usage.reply(name, res.status, res.headers, undefined, windows);
+    if (held && tokenOf(held) === value.token) usage.reply(name, res.status, windows);
     return { status: res.status, seen: usage.seen(name) };
   };
 }

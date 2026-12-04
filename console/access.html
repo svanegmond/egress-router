@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Access · egress router</title>
+<link rel="stylesheet" href="/console/console.css">
+<style>
+  .grid-wrap { overflow-x: auto; width: fit-content; max-width: 100%; }
+  .grid { width: auto; }
+  .grid td.summary { min-width: 96px; }
+  .grid th, .grid td { border-bottom: 1px solid var(--border); }
+  .grid thead th { padding: 8px 6px; vertical-align: top; }
+  .grid thead th.issuer-start, .grid thead th.ups { text-align: center; }
+  .grid thead th.ups { text-transform: none; letter-spacing: 0; font-family: var(--mono); font-weight: 560; padding-top: 0; }
+  .grid thead tr.issuers th.head-cell { color: var(--fg); letter-spacing: 0.04em; }
+  .grid .issuer-start { border-left: 1px solid var(--border-strong); }
+  .grid tbody th { text-transform: none; letter-spacing: 0; font-size: var(--fs-md); color: var(--fg); font-weight: 620; padding: 6px 8px; }
+  .grid tbody td { padding: 5px 6px; }
+  .who { display: flex; align-items: center; gap: 4px; }
+  .who .btn { padding: 2px 4px; }
+  select.cred { appearance: none; font: inherit; font-family: var(--mono); font-size: var(--fs-code); color: var(--fg); background: var(--bg); border: 1px solid var(--border-strong); border-radius: 5px; padding: 3px 8px; width: 128px; text-overflow: ellipsis; cursor: pointer; }
+  select.cred.none { color: var(--fg-faint); border-style: dashed; }
+  select.cred[data-tone="danger"] { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
+  select.cred[data-tone="warn"] { border-color: var(--warn); color: var(--warn); }
+  select.cred.changed, .perm.changed { outline: 2px dashed var(--accent); outline-offset: 1px; }
+  .perms { display: flex; gap: 2px; }
+  .grid thead th.ups { white-space: normal; }
+  .grid thead th .legend { display: block; max-width: 100px; line-height: 1.3; font-family: var(--sans); font-size: var(--fs-xs); color: var(--fg-faint); font-weight: 450; }
+  .grid thead th .legend span { color: var(--fg-dim); font-weight: 650; }
+  .perm { font: inherit; font-family: var(--mono); font-size: var(--fs-xs); font-weight: 650; width: 22px; padding: 1px 0; border-radius: 4px; border: 1px solid var(--border); background: transparent; color: var(--fg-faint); cursor: pointer; }
+  .perm[aria-pressed="true"] { background: var(--grant-soft); border-color: var(--grant-border); color: var(--fg); }
+  .perms.off .perm[aria-pressed="false"] { opacity: 0.5; }
+  .spend small { display: block; color: var(--fg-faint); font-size: var(--fs-xs); }
+  .subs { padding: 14px 18px; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px 32px; }
+  .subs h2 { grid-column: 1 / -1; }
+  .sub { display: grid; gap: 6px; align-content: start; }
+  .sub .who { display: flex; gap: 10px; align-items: baseline; }
+  .sub .who a { color: var(--fg); text-decoration: none; font-weight: 650; }
+
+  .grid thead th.head-cell { padding: 0; height: 1px; }
+  .grid thead th.head-cell.named { border-bottom: 0; }
+  .grid thead th.head-cell:hover { background: var(--bg-elev); }
+  .issuer-toggle { display: flex; width: 100%; height: 100%; justify-content: center; align-items: flex-start; padding: 8px 6px; border: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
+  .issuer-toggle:hover { color: var(--accent); }
+  .grid td.summary { text-align: center; }
+  .mark { width: 34px; height: 26px; border-radius: 5px; border: 1px solid var(--grant-border); background: var(--grant-soft); color: var(--fg); font: inherit; font-weight: 700; cursor: pointer; }
+  .mark .part { font-size: var(--fs-xs); font-weight: 650; font-variant-numeric: tabular-nums; }
+  .mark:has(.part) { width: auto; padding: 0 6px; background: linear-gradient(90deg, var(--grant-soft) 50%, transparent 50%); }
+  .mark.none { border: 1px dashed var(--border); background: transparent; }
+  .mark[data-tone="danger"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+  .mark[data-tone="warn"] { border-color: var(--warn); color: var(--warn); }
+  .mark.changed { outline: 2px dashed var(--accent); outline-offset: 1px; }
+  .staged { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 30; display: flex; align-items: center; gap: 14px; padding: 10px 12px 10px 18px; background: var(--bg-elev); border: 1px solid var(--accent-border); border-radius: 10px; box-shadow: var(--shadow); }
+</style>
+</head>
+<body>
+<main id="content" class="page"></main>
+<script src="/console/snapshot.js"></script>
+<script src="/console/console.js"></script>
+<script>
+"use strict";
+mountChrome("access", "Access");
+
+const WINDOWS = { "1d": 1, "7d": 7, "30d": 30 };
+let windowKey = sessionStorage.getItem("egress-window") ?? "7d";
+const ISSUERS = Model.issuers();
+const EGRESSORS = S.egressors.map((e) => e.id);
+/** The grants as staged on the page; saved only from Review. */
+let draft = structuredClone(S.grants);
+
+/** One issuer cell is the whole grant when the issuer has one upstream with one permission. */
+const single = (issuer) => issuer.upstreams.length === 1 && Object.keys(issuer.upstreams[0].permissions).length === 1;
+
+/** The grants with the ones holding no upstream left out: a grant with no upstream is no grant. */
+function settled(grants) {
+  const out = {};
+  for (const [egressor, held] of Object.entries(grants)) {
+    for (const [issuer, grant] of Object.entries(held)) {
+      const upstreams = Object.fromEntries(Object.entries(grant.upstreams).filter(([, perms]) => perms.length));
+      if (Object.keys(upstreams).length) (out[egressor] ??= {})[issuer] = { credential: grant.credential, upstreams };
+    }
+  }
+  return out;
+}
+
+/** What turns grants `a` into grants `b`, one entry per egressor and issuer that differs. */
+function diff(a, b) {
+  const out = [];
+  const egressors = [...new Set([...Object.keys(a), ...Object.keys(b)])];
+  for (const egressor of egressors) {
+    for (const { id: issuer, upstreams } of ISSUERS) {
+      const was = a[egressor]?.[issuer];
+      const now = b[egressor]?.[issuer];
+      if (!was && !now) continue;
+      const lines = [];
+      if (was && now && was.credential !== now.credential) lines.push({ kind: "swap", text: `credential ${was.credential} → ${now.credential}` });
+      for (const upstream of upstreams) {
+        const before = was?.upstreams[upstream.id] ?? [];
+        const after = now?.upstreams[upstream.id] ?? [];
+        const added = after.filter((p) => !before.includes(p));
+        const removed = before.filter((p) => !after.includes(p));
+        if (added.length) lines.push({ kind: "add", text: `${upstream.id}: ${added.join(", ")}`, rules: added.flatMap((p) => upstream.permissions[p]) });
+        if (removed.length) lines.push({ kind: "remove", text: `${upstream.id}: ${removed.join(", ")}` });
+      }
+      if (lines.length) out.push({ egressor, issuer, credential: (now ?? was).credential, verb: !was ? "grant" : !now ? "revoke" : "change", lines });
+    }
+  }
+  return out;
+}
+
+function changesHtml(changes) {
+  if (!changes.length) return '<p class="faint">No change.</p>';
+  const sign = { add: "+", remove: "−", swap: "~" };
+  return `<div class="changes">${changes.map((c) => `<div class="change"><div class="line"><b>${esc(c.egressor)}</b><span class="dim">${c.verb} ${esc(c.issuer)} · ${esc(c.credential)}</span></div>
+    ${c.lines.map((l) => `<div class="change" data-kind="${l.kind}"><div class="line"><span class="sign">${sign[l.kind]}</span><span class="mono">${esc(l.text)}</span></div>${l.rules ? `<div class="rules">${l.rules.map((r) => `<span>${esc(r)}</span>`).join("")}</div>` : ""}</div>`).join("")}</div>`).join("")}</div>`;
+}
+
+/* ---- figures and attention ---- */
+function figures() {
+  const t = usageOver(WINDOWS[windowKey]);
+  return `<div class="figures">
+    <div class="card figure"><span class="eyebrow">Credit spend</span><span class="v" data-figure="credit">${fmt.usd(t.credit)}</span>${t.byok > 0 ? `<span class="aside" data-figure="byok">+ ${fmt.usd(t.byok)} on your own keys (BYOK)</span>` : ""}</div>
+    <div class="card figure"><span class="eyebrow">Cache hit</span><span class="v" data-figure="cache">${fmt.pct(t.cached, t.input)}</span><span class="aside">cached ÷ input tokens</span></div>
+    ${attention()}
+  </div>`;
+}
+
+/** This page shows quota on the Quota gauges only, so every other health reading on it leaves quota out. */
+const ACCESS = { quota: false };
+
+/** Credentials that cannot serve or may not, beside the figures. */
+function attention() {
+  const items = S.credentials.flatMap((c) => {
+    const { tone, text } = health(c, ACCESS);
+    if (tone !== "danger" && tone !== "warn") return [];
+    const used = Model.grantsUsing(c.name);
+    const who = used.length ? `${used.map((g) => g.egressor).join(", ")} on ${[...new Set(used.map((g) => g.issuer))].join(", ")}` : "no grant uses it";
+    return [`<a href="credentials.html#c-${esc(c.name)}" data-tone="${tone}"><span class="dot"></span><b class="mono">${esc(c.name)}</b><span>${esc(text)}</span><span class="what">· ${esc(who)}</span></a>`];
+  });
+  return items.length ? `<section class="card attention" aria-label="Needs attention"><span class="eyebrow">Needs attention</span>${items.join("")}</section>` : "";
+}
+
+/* ---- quota ---- */
+/** Every credential whose issuer reports subscription windows, with its gauges; opening the page checks each to refresh them. */
+/** Credentials that report quota and at least one grant uses. Unused credentials stay off this card. */
+const QUOTA = S.credentials.filter((c) => c.kind !== null && S.quotaIssuers.includes(c.issuer) && Model.grantsUsing(c.name).length);
+function subscriptions() {
+  if (!QUOTA.length) return "";
+  return `<section class="card subs" aria-labelledby="subs-h"><h2 id="subs-h" class="eyebrow">Quota</h2>${QUOTA.map((c) => {
+    const users = [...new Set(Model.grantsUsing(c.name).map((g) => g.egressor))];
+    return `<div class="sub" data-sub="${esc(c.name)}"><div class="who"><a class="mono" href="credentials.html#c-${esc(c.name)}">${esc(c.name)}</a><span class="faint small">${esc(users.join(", "))}</span></div><div data-quota>${quota(c)}</div></div>`;
+  }).join("")}</section>`;
+}
+
+async function refreshSubscriptions() {
+  for (const c of QUOTA) {
+    try {
+      const { check } = await api("credential-check", { name: c.name });
+      if (check.status === undefined) continue;
+      Object.assign(c, { status: "present", seen: check.seen });
+    } catch {
+      continue;
+    }
+    const cell = $(`[data-sub="${CSS.escape(c.name)}"] [data-quota]`);
+    if (cell) cell.innerHTML = quota(c);
+  }
+}
+
+/* ---- grid ---- */
+function credentialSelect(egressor, issuer) {
+  const grant = draft[egressor]?.[issuer.id];
+  const saved = S.grants[egressor]?.[issuer.id];
+  const names = [...new Set([...S.credentials.filter((c) => c.issuer === issuer.id).map((c) => c.name), ...(grant ? [grant.credential] : [])])];
+  const chosen = grant ? Model.credential(grant.credential) : undefined;
+  const tone = chosen ? health(chosen, ACCESS).tone : "";
+  const changed = (grant?.credential ?? null) !== (saved?.credential ?? null) ? " changed" : "";
+  // The column names the issuer, so a name that repeats it shows without it: openrouter-example reads as example.
+  const shown = (name) => (name.startsWith(`${issuer.id}-`) ? name.slice(issuer.id.length + 1) : name);
+  const options = [`<option value="">—</option>`, ...names.map((name) => `<option value="${esc(name)}"${name === grant?.credential ? " selected" : ""}>${esc(shown(name))}</option>`)];
+  const label = `${egressor} credential on ${issuer.id}`;
+  return `<select class="cred${grant ? "" : " none"}${changed}" data-tone="${tone}" data-e="${esc(egressor)}" data-i="${esc(issuer.id)}" aria-label="${esc(label)}" title="${esc(chosen ? `${chosen.name}: ${health(chosen, ACCESS).text}` : "no grant")}">${options.join("")}</select>`;
+}
+
+/** A permission's letter in the grid; each upstream's permissions start with different letters, and the header spells them out. */
+const initial = (permission) => permission.slice(0, 1).toUpperCase();
+
+function permissionCell(egressor, issuer, upstream) {
+  const grant = draft[egressor]?.[issuer.id];
+  const held = grant?.upstreams[upstream.id] ?? [];
+  const saved = S.grants[egressor]?.[issuer.id]?.upstreams[upstream.id] ?? [];
+  return `<div class="perms${grant ? "" : " off"}">${Object.keys(upstream.permissions).map((p) => {
+    const on = held.includes(p);
+    const changed = on !== saved.includes(p) ? " changed" : "";
+    return `<button type="button" class="perm${changed}" aria-pressed="${on}" aria-label="${esc(`${egressor} ${p} on ${upstream.id}`)}" data-e="${esc(egressor)}" data-i="${esc(issuer.id)}" data-u="${esc(upstream.id)}" data-p="${esc(p)}" title="${esc(`${p}\n${upstream.permissions[p].join("\n")}`)}">${esc(initial(p))}</button>`;
+  }).join("")}</div>`;
+}
+
+/** Which issuer columns are open to their credential and permissions; every other one is a single column of marks. */
+const OPEN_KEY = "egress-open-issuers";
+const open = new Set(JSON.parse(localStorage.getItem(OPEN_KEY) ?? "[]"));
+function toggleIssuer(id) {
+  if (open.has(id)) open.delete(id);
+  else open.add(id);
+  localStorage.setItem(OPEN_KEY, JSON.stringify([...open]));
+  render();
+}
+
+/**
+ * A closed issuer column's mark for one egressor: ✓ when the grant holds every permission of every upstream, the count
+ * held of the count there is when it holds some, nothing without a grant. Its colour is the credential's health; a staged change is outlined.
+ */
+function summaryCell(egressor, issuer) {
+  const grant = settled(draft)[egressor]?.[issuer.id];
+  const saved = S.grants[egressor]?.[issuer.id];
+  const changed = JSON.stringify(grant ?? null) !== JSON.stringify(saved ?? null) ? " changed" : "";
+  const label = `${egressor} on ${issuer.id}`;
+  if (!grant) return `<button type="button" class="mark none${changed}" data-open="${esc(issuer.id)}" aria-label="${esc(`${label}: no grant`)}" title="no grant"></button>`;
+  const all = issuer.upstreams.reduce((n, u) => n + Object.keys(u.permissions).length, 0);
+  const held = Object.values(grant.upstreams).reduce((n, perms) => n + perms.length, 0);
+  const c = Model.credential(grant.credential);
+  const tone = c ? health(c, ACCESS).tone : "danger";
+  const what = held === all ? "everything" : `${held} of ${all} permissions`;
+  return `<button type="button" class="mark${changed}" data-tone="${tone}" data-open="${esc(issuer.id)}" aria-label="${esc(`${label}: ${what}, credential ${grant.credential}`)}" title="${esc(`${grant.credential} · ${c ? health(c, ACCESS).text : "missing"} · ${what}`)}">${held === all ? "✓" : `<span class="part">${held}/${all}</span>`}</button>`;
+}
+
+function grid() {
+  if (!EGRESSORS.length) return '<p class="faint">No egressors yet.</p>';
+  // An open issuer names its upstreams and permissions in a second header row; a closed one, or an open one whose only
+  // upstream shares its name, needs none and spans both rows.
+  const short = (issuer, upstream) => (upstream.id.startsWith(`${issuer.id}-`) ? upstream.id.slice(issuer.id.length + 1) : upstream.id);
+  const named = (i) => open.has(i.id) && (!single(i) || i.upstreams[0].id !== i.id);
+  const rowspan = ISSUERS.some(named) ? ' rowspan="2"' : "";
+  const toggle = (i) => `<button type="button" class="issuer-toggle" data-toggle="${esc(i.id)}" aria-label="${esc(i.id)}" aria-expanded="${open.has(i.id)}" title="${open.has(i.id) ? "Close" : "Open"} ${esc(i.id)}">${esc(i.id)}</button>`;
+  const top = ISSUERS.map((i) => (named(i)
+    ? `<th class="issuer-start head-cell named" colspan="${single(i) ? 1 : 1 + i.upstreams.length}">${toggle(i)}</th>`
+    : `<th class="issuer-start head-cell"${rowspan}>${toggle(i)}</th>`)).join("");
+  const second = ISSUERS.filter(named).map((i) => (single(i)
+    ? `<th class="ups issuer-start">${esc(i.upstreams[0].id)}</th>`
+    : `<th class="ups issuer-start">credential</th>${i.upstreams.map((u) => `<th class="ups" title="${esc(Object.keys(u.permissions).map((p) => `${initial(p)} ${p}`).join("\n"))}">${esc(short(i, u))}<span class="legend">${Object.keys(u.permissions).map((p) => `<span>${initial(p)}</span>${esc(p.slice(1))}`).join(" ")}</span></th>`).join("")}`)).join("");
+  const rows = EGRESSORS.map((e) => {
+    const t = usageOver(WINDOWS[windowKey], (row) => row.egressor === e);
+    const cells = ISSUERS.map((i) => (!open.has(i.id)
+      ? `<td class="issuer-start summary">${summaryCell(e, i)}</td>`
+      : `<td class="issuer-start">${credentialSelect(e, i)}</td>${single(i) ? "" : i.upstreams.map((u) => `<td>${permissionCell(e, i, u)}</td>`).join("")}`)).join("");
+    return `<tr data-egressor="${esc(e)}"><th scope="row"><span class="who">${esc(e)}<button type="button" class="btn ghost" data-menu="${esc(e)}" aria-label="${esc(e)} actions">${icon("more")}</button></span></th>
+      <td class="r spend" data-spend="${esc(e)}">${t.credit || t.byok ? fmt.usd(t.credit) : '<span class="faint">—</span>'}${t.byok > 0 ? `<small>+ ${fmt.usd(t.byok)} BYOK</small>` : ""}</td>
+      <td class="r">${t.input ? fmt.pct(t.cached, t.input) : '<span class="faint">—</span>'}</td>${cells}</tr>`;
+  }).join("");
+  return `<div class="grid-wrap card"><table class="grid"><thead><tr class="issuers"><th${rowspan}>Egressor</th><th class="r"${rowspan}>Spend</th><th class="r"${rowspan}>Cache</th>${top}</tr>
+    ${second ? `<tr>${second}</tr>` : ""}</thead><tbody>${rows}</tbody></table></div>`;
+}
+
+/* ---- staging ---- */
+function stage(egressor, edit) {
+  const held = (draft[egressor] ??= {});
+  edit(held);
+  if (!Object.keys(held).length) delete draft[egressor];
+  render();
+}
+
+function onCredential(select) {
+  const { e, i } = select.dataset;
+  const issuer = ISSUERS.find((x) => x.id === i);
+  stage(e, (held) => {
+    if (!select.value) return void delete held[i];
+    if (held[i]) held[i].credential = select.value;
+    else held[i] = { credential: select.value, upstreams: single(issuer) ? { [issuer.upstreams[0].id]: Object.keys(issuer.upstreams[0].permissions) } : {} };
+  });
+}
+
+function onPermission(button) {
+  const { e, i, u, p } = button.dataset;
+  const choices = S.credentials.filter((c) => c.issuer === i);
+  if (!draft[e]?.[i] && choices.length !== 1) {
+    toast(choices.length ? `Pick ${e}'s ${i} credential first` : `Add a ${i} credential first`);
+    $(`select.cred[data-e="${CSS.escape(e)}"][data-i="${CSS.escape(i)}"]`).focus();
+    return;
+  }
+  stage(e, (held) => {
+    held[i] ??= { credential: choices[0].name, upstreams: {} };
+    const perms = held[i].upstreams[u] ?? [];
+    const next = perms.includes(p) ? perms.filter((x) => x !== p) : [...perms, p];
+    const order = Object.keys(Model.upstream(u).permissions);
+    if (next.length) held[i].upstreams[u] = order.filter((x) => next.includes(x));
+    else delete held[i].upstreams[u];
+  });
+}
+
+function stagedBar(count) {
+  if (!count) return "";
+  return `<div class="staged" role="region" aria-label="Staged changes"><b>${count} staged change${count === 1 ? "" : "s"}</b>${btn("Discard", { cls: "ghost", attrs: "data-discard" })}${btn("Review", { cls: "primary", attrs: "data-review" })}</div>`;
+}
+
+function review() {
+  const changes = diff(S.grants, settled(draft));
+  const d = openDrawer(`<header><div class="grow"><span class="eyebrow">Review</span><h2 id="drawer-title">Grant changes</h2></div>${closeBtn}</header>
+    <div class="body">${changesHtml(changes)}</div>
+    <footer><p class="err grow" data-err role="alert"></p>${btn("Cancel", { cls: "ghost", attrs: "data-close" })}${btn("Save", { cls: "primary", attrs: "data-save" })}</footer>`);
+  $$("[data-close]", d).forEach((b) => b.addEventListener("click", closeOverlays));
+  $("[data-save]", d).addEventListener("click", async () => {
+    if (await attempt(d, () => api("grants", { grants: settled(draft), before: S.grants }))) reloadDone(`Saved ${changes.length} grant change${changes.length === 1 ? "" : "s"}`);
+  });
+}
+
+function history() {
+  const entries = S.versions.map((version, i) => ({ version, after: i === 0 ? S.grants : S.versions[i - 1].grants }));
+  const when = (file) => clock(file.replace(/\.json$/, ""));
+  const d = openDrawer(`<header><div class="grow"><span class="eyebrow">Grants</span><h2 id="drawer-title">History</h2></div>${closeBtn}</header>
+    <div class="body"><p class="err" data-err role="alert"></p>${entries.length ? entries.map(({ version, after }) => `<section class="version"><div class="row"><b class="grow">${esc(when(version.file))}</b>${btn("Restore before this", { cls: "sm", attrs: `data-restore="${esc(version.file)}"` })}</div>${changesHtml(diff(version.grants, after))}</section>`).join("") : '<p class="faint">No grant has changed yet.</p>'}</div>`);
+  $$("[data-restore]", d).forEach((b) => b.addEventListener("click", async () => {
+    if (await attempt(d, () => api("restore", { version: b.dataset.restore }))) reloadDone("Grants restored");
+  }));
+}
+
+/* ---- egressors ---- */
+function createEgressor() {
+  const m = openModal(`<div class="row"><h2 id="modal-title" class="grow">New egressor</h2>${closeBtn}</div>
+    <label class="field"><span>Name</span><input class="input mono" data-name autocomplete="off" spellcheck="false"></label><p class="err" data-err role="alert"></p>
+    <div class="actions">${btn("Cancel", { cls: "ghost", attrs: "data-close" })}${btn("Create", { cls: "primary", attrs: "data-go" })}</div>`);
+  $("[data-go]", m).addEventListener("click", async () => {
+    const id = $("[data-name]", m).value.trim();
+    let reply;
+    if (await attempt(m, async () => { reply = await api("egressor-create", { id }); })) showKeyOnce(id, reply.key);
+  });
+}
+
+function rotateKey(id) {
+  const m = openModal(`<h2 id="modal-title">Rotate ${esc(id)}'s key?</h2><p>The current key stops working at once. Its grants stay.</p><p class="err" data-err role="alert"></p>
+    <div class="actions">${btn("Cancel", { cls: "ghost", attrs: "data-close" })}${btn("Rotate", { cls: "primary", attrs: "data-go" })}</div>`);
+  $("[data-go]", m).addEventListener("click", async () => {
+    let reply;
+    if (await attempt(m, async () => { reply = await api("egressor-rotate-key", { id }); })) showKeyOnce(id, reply.key);
+  });
+}
+
+function deleteEgressor(id) {
+  const held = Object.keys(S.grants[id] ?? {});
+  const m = openModal(`<h2 id="modal-title">Delete ${esc(id)}?</h2><p>Its key stops working and its grants are removed${held.length ? ` (${esc(held.join(", "))})` : ""}. History keeps them.</p><p class="err" data-err role="alert"></p>
+    <div class="actions">${btn("Cancel", { cls: "ghost", attrs: "data-close" })}${btn("Delete", { cls: "danger", attrs: "data-go" })}</div>`);
+  $("[data-go]", m).addEventListener("click", async () => { if (await attempt(m, () => api("egressor-delete", { id }))) reloadDone(`Deleted ${id}`); });
+}
+
+/* ---- page ---- */
+/** Which control has focus, so a render can give it back. */
+const focusKey = (el) => (el?.dataset?.e ? `${el.tagName}|${el.dataset.e}|${el.dataset.i}|${el.dataset.u ?? ""}|${el.dataset.p ?? ""}` : null);
+
+function render() {
+  const focused = focusKey(document.activeElement);
+  const staged = diff(S.grants, settled(draft)).reduce((n, c) => n + c.lines.length, 0);
+  const locked = staged ? 'disabled title="Save or discard the staged changes first"' : "";
+  $("#content").innerHTML = `
+    <div class="head"><h1 class="grow">Access</h1><div class="seg" role="group" aria-label="Window">${Object.keys(WINDOWS).map((k) => `<button type="button" data-window="${k}" aria-pressed="${k === windowKey}">${k}</button>`).join("")}</div></div>
+    ${figures()}
+    ${subscriptions()}
+    <section class="stack" aria-labelledby="grants-h">
+      <div class="row"><h2 id="grants-h" class="grow">Grants</h2>${btn("History", { cls: "ghost", attrs: "data-history" })}${btn("New egressor", { attrs: `data-create ${locked}` })}</div>
+      ${grid()}
+    </section>
+    ${stagedBar(staged)}`;
+  $$("[data-window]").forEach((b) => b.addEventListener("click", () => { windowKey = b.dataset.window; sessionStorage.setItem("egress-window", windowKey); render(); }));
+  $$("select.cred").forEach((s) => s.addEventListener("change", () => onCredential(s)));
+  $$(".perm").forEach((b) => b.addEventListener("click", () => onPermission(b)));
+  $$("[data-toggle]").forEach((b) => b.addEventListener("click", () => toggleIssuer(b.dataset.toggle)));
+  $$("[data-open]").forEach((b) => b.addEventListener("click", () => toggleIssuer(b.dataset.open)));
+  $$("[data-menu]").forEach((b) => b.addEventListener("click", () => {
+    if (staged) return toast("Save or discard the staged changes first");
+    const id = b.dataset.menu;
+    openMenu(b, [["Rotate key", () => rotateKey(id)], ["Delete", () => deleteEgressor(id), "danger"]]);
+  }));
+  $("[data-history]").addEventListener("click", history);
+  $("[data-create]").addEventListener("click", createEgressor);
+  $("[data-discard]")?.addEventListener("click", () => { draft = structuredClone(S.grants); render(); });
+  $("[data-review]")?.addEventListener("click", review);
+  if (focused) $$("select.cred, .perm").find((el) => focusKey(el) === focused)?.focus();
+}
+render();
+refreshSubscriptions();
+</script>
+</body>
+</html>
