@@ -57,7 +57,10 @@ async function start(upstream, options = {}) {
   return { router, usage, call, metrics, stop: () => router.close() };
 }
 
-const row = (fields) => ({ day: "2026-01-15", requests: 1, input: 0, cached: 0, output: 0, cost: null, ...fields });
+const row = (fields) => ({ day: "2026-01-15", input: 0, cached: 0, credit: 0, byok: 0, allowance: 0, ...fields });
+const result = (fields) => ({ input: 0, cached: 0, output: 0, credit: 0, byok: 0, allowance: 0, ...fields });
+/** How many tapped replies to `upstream` the router could not read, from /metrics. */
+const unknowns = async (metrics, upstream = "openrouter") => Number(new RegExp(`^egress_usage_unknown_total\\{upstream="${upstream}"\\} (\\d+)$`, "m").exec(await metrics())?.[1] ?? 0);
 
 const SHAPES = [
   {
@@ -69,15 +72,23 @@ const SHAPES = [
         sse(data({ model: "a/b", choices: [{ delta: { content: "hi" } }], usage: null })),
         sse(data({ model: "a/b", choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, cost: 0.0123, prompt_tokens_details: { cached_tokens: 40, cache_write_tokens: 5 } } }), "data: [DONE]"),
       ], { headers: { "content-type": "text/event-stream" } }),
-    want: row({ egressor: "pi", upstream: "openrouter", model: "a/b", input: 100, cached: 40, output: 20, cost: 0.0123 }),
+    want: row({ egressor: "pi", upstream: "openrouter", input: 100, cached: 40, credit: 0.0123 }),
   },
   {
-    name: "OpenCode Go chat completions (allowance is the cost)",
+    name: "OpenRouter BYOK (cost is the fee, the provider's charge is byok)",
+    egressor: "pi",
+    path: "/openrouter/api/v1/chat/completions",
+    reply: () =>
+      new Response(JSON.stringify({ model: "a/b", choices: [], usage: { prompt_tokens: 50, completion_tokens: 5, cost: 0.001, is_byok: true, cost_details: { upstream_inference_cost: 0.02 } } }), { headers: { "content-type": "application/json" } }),
+    want: row({ egressor: "pi", upstream: "openrouter", input: 50, credit: 0.001, byok: 0.02 }),
+  },
+  {
+    name: "OpenCode Go chat completions (allowance, not credit)",
     egressor: "pi",
     path: "/opencode-go/zen/go/v1/chat/completions",
     reply: () =>
       streamed([sse(data({ model: "glm-5", usage: { prompt_tokens: 10, completion_tokens: 3, cost: 9, opencode: { allowance: 0.004 } } }))], { headers: { "content-type": "text/event-stream" } }),
-    want: row({ egressor: "pi", upstream: "opencode-go", model: "glm-5", input: 10, output: 3, cost: 0.004 }),
+    want: row({ egressor: "pi", upstream: "opencode-go", input: 10, allowance: 0.004 }),
   },
   {
     name: "Codex responses with no content-type",
@@ -88,7 +99,7 @@ const SHAPES = [
         sse("event: response.created\n" + data({ type: "response.created", response: { model: "gpt-x" } })),
         sse("event: response.completed\n" + data({ type: "response.completed", response: { model: "gpt-x", usage: { input_tokens: 50, output_tokens: 7, input_tokens_details: { cached_tokens: 30 } } } })),
       ]),
-    want: row({ egressor: "main", upstream: "openai-codex", model: "gpt-x", input: 50, cached: 30, output: 7 }),
+    want: row({ egressor: "main", upstream: "openai-codex", input: 50, cached: 30 }),
   },
   {
     name: "Anthropic message_start plus cumulative message_delta",
@@ -99,28 +110,28 @@ const SHAPES = [
         sse("event: message_start\n" + data({ type: "message_start", message: { model: "claude-x", usage: { input_tokens: 5, cache_read_input_tokens: 20, cache_creation_input_tokens: 10, output_tokens: 1 } } })),
         sse("event: message_delta\n" + data({ type: "message_delta", usage: { output_tokens: 8 } }), "event: message_delta\n" + data({ type: "message_delta", usage: { output_tokens: 42 } })),
       ], { headers: { "content-type": "text/event-stream" } }),
-    want: row({ egressor: "unlimiter", upstream: "anthropic", model: "claude-x", input: 35, cached: 20, output: 42 }),
+    want: row({ egressor: "unlimiter", upstream: "anthropic", input: 35, cached: 20 }),
   },
   {
     name: "a non-streamed chat completion",
     egressor: "steve",
     path: "/openrouter/api/v1/chat/completions",
     reply: () => new Response(JSON.stringify({ model: "c/d", choices: [], usage: { prompt_tokens: 9, completion_tokens: 2, cost: 0.5 } }), { headers: { "content-type": "application/json" } }),
-    want: row({ egressor: "steve", upstream: "openrouter", model: "c/d", input: 9, output: 2, cost: 0.5 }),
+    want: row({ egressor: "steve", upstream: "openrouter", input: 9, credit: 0.5 }),
   },
   {
     name: "a non-streamed Anthropic message",
     egressor: "main",
     path: "/anthropic/v1/messages",
     reply: () => new Response(JSON.stringify({ type: "message", model: "claude-y", usage: { input_tokens: 4, cache_read_input_tokens: 6, output_tokens: 3 } })),
-    want: row({ egressor: "main", upstream: "anthropic", model: "claude-y", input: 10, cached: 6, output: 3 }),
+    want: row({ egressor: "main", upstream: "anthropic", input: 10, cached: 6 }),
   },
   {
     name: "a non-streamed Responses object",
     egressor: "pi",
     path: "/openrouter/api/v1/responses",
     reply: () => new Response(JSON.stringify({ object: "response", model: "e/f", usage: { input_tokens: 8, output_tokens: 1 } })),
-    want: row({ egressor: "pi", upstream: "openrouter", model: "e/f", input: 8, output: 1 }),
+    want: row({ egressor: "pi", upstream: "openrouter", input: 8 }),
   },
 ];
 
@@ -147,7 +158,7 @@ test("frames split across chunks, in LF and CRLF, still count once", async () =>
   try {
     assert.equal(await (await call("pi", "POST", "/openrouter/api/v1/chat/completions", "{}")).text(), text);
     await until(() => usage.rows().length === 1, "a row");
-    assert.deepEqual(usage.rows(), [row({ egressor: "pi", upstream: "openrouter", model: "a/b", input: 11, output: 4 })]);
+    assert.deepEqual(usage.rows(), [row({ egressor: "pi", upstream: "openrouter", input: 11 })]);
   } finally {
     await stop();
   }
@@ -160,21 +171,7 @@ test("a multi-byte character split across chunks does not lose the usage", async
   try {
     await (await call("pi", "POST", "/openrouter/api/v1/chat/completions", "{}")).arrayBuffer();
     await until(() => usage.rows().length === 1, "a row");
-    assert.equal(usage.rows()[0].model, "é/ü");
-  } finally {
-    await stop();
-  }
-});
-
-test("a model name is capped at 128 characters, and a missing one is 'unknown'", async () => {
-  let reply = streamed([sse(data({ model: "m".repeat(300), usage: { prompt_tokens: 1, completion_tokens: 1 } }))]);
-  const { usage, call, stop } = await start(() => reply);
-  try {
-    await (await call("pi", "POST", "/openrouter/api/v1/chat/completions", "{}")).text();
-    reply = streamed([sse(data({ usage: { prompt_tokens: 2, completion_tokens: 2 } }))]);
-    await (await call("pi", "POST", "/openrouter/api/v1/chat/completions", "{}")).text();
-    await until(() => usage.rows().length === 2, "two rows");
-    assert.deepEqual(usage.rows().map((entry) => entry.model).sort(), ["m".repeat(128), "unknown"]);
+    assert.equal(usage.rows()[0].input, 3);
   } finally {
     await stop();
   }
@@ -206,7 +203,7 @@ test("model lists, count_tokens and failed replies record nothing", async () => 
 test("Google upstreams record nothing", async () => {
   const { usage, call, stop } = await start(() => new Response('{"usage":{"prompt_tokens":1,"completion_tokens":1}}'));
   try {
-    assert.equal((await call("laneway", "GET", "/google-gmail/gmail/v1/users/me/labels")).status, 200);
+    assert.equal((await call("work", "GET", "/google-gmail/gmail/v1/users/me/labels")).status, 200);
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.deepEqual(usage.rows(), []);
   } finally {
@@ -214,15 +211,14 @@ test("Google upstreams record nothing", async () => {
   }
 });
 
-test("a reply that breaks, a client that leaves, or a garbage final frame counts the request with unknown usage", async () => {
-  const unknown = (egressor) => row({ egressor, upstream: "openrouter", model: "unknown" });
+test("a reply that breaks, a client that leaves, or a garbage final frame records nothing and counts as unknown", async () => {
   const good = sse(data({ model: "a/b", usage: { prompt_tokens: 1, completion_tokens: 1 } }));
 
   const broken = await start(() => streamed([good, sse(data({ choices: [] }))], { fail: true }));
   try {
     await broken.call("steve", "POST", "/openrouter/api/v1/chat/completions", "{}").then((res) => res.text()).catch(() => {});
-    await until(() => broken.usage.rows().length === 1, "a row");
-    assert.deepEqual(broken.usage.rows(), [unknown("steve")]);
+    await until(async () => (await unknowns(broken.metrics)) === 1, "an unknown");
+    assert.deepEqual(broken.usage.rows(), []);
   } finally {
     await broken.stop();
   }
@@ -230,8 +226,8 @@ test("a reply that breaks, a client that leaves, or a garbage final frame counts
   const garbage = await start(() => streamed([good, sse('data: {"usage": {oops')]));
   try {
     await (await garbage.call("steve", "POST", "/openrouter/api/v1/chat/completions", "{}")).text();
-    await until(() => garbage.usage.rows().length === 1, "a row");
-    assert.deepEqual(garbage.usage.rows(), [unknown("steve")]);
+    await until(async () => (await unknowns(garbage.metrics)) === 1, "an unknown");
+    assert.deepEqual(garbage.usage.rows(), []);
   } finally {
     await garbage.stop();
   }
@@ -247,8 +243,8 @@ test("a reply that breaks, a client that leaves, or a garbage final frame counts
     });
     await res.body.getReader().read();
     controller.abort();
-    await until(() => left.usage.rows().length === 1, "a row");
-    assert.deepEqual(left.usage.rows(), [unknown("steve")]);
+    await until(async () => (await unknowns(left.metrics)) === 1, "an unknown");
+    assert.deepEqual(left.usage.rows(), []);
   } finally {
     await left.stop();
   }
@@ -264,46 +260,46 @@ test("an Anthropic-shaped reply through OpenRouter takes its cost, and a cumulat
   try {
     await (await call("pi", "POST", "/openrouter/api/v1/messages", "{}")).text();
     await until(() => usage.rows().length === 1, "a row");
-    assert.deepEqual(usage.rows(), [row({ egressor: "pi", upstream: "openrouter", model: "claude-x", input: 30, cached: 20, output: 9, cost: 0.05 })]);
+    assert.deepEqual(usage.rows(), [row({ egressor: "pi", upstream: "openrouter", input: 30, cached: 20, credit: 0.05 })]);
   } finally {
     await stop();
   }
 });
 
 test("a garbage usage frame mid-stream makes the reply unknown even when the final frame is good", async () => {
-  const { usage, call, stop } = await start(() =>
+  const { usage, call, metrics, stop } = await start(() =>
     streamed([sse('data: {"usage": {oops'), sse(data({ model: "a/b", usage: { prompt_tokens: 4, completion_tokens: 1 } }))]),
   );
   try {
     await (await call("steve", "POST", "/openrouter/api/v1/chat/completions", "{}")).text();
-    await until(() => usage.rows().length === 1, "a row");
-    assert.deepEqual(usage.rows(), [row({ egressor: "steve", upstream: "openrouter", model: "unknown" })]);
+    await until(async () => (await unknowns(metrics)) === 1, "an unknown");
+    assert.deepEqual(usage.rows(), []);
   } finally {
     await stop();
   }
 });
 
-test("a 200 KB Codex final frame in 16 KB chunks still counts its usage and model", async () => {
+test("a 200 KB Codex final frame in 16 KB chunks still counts its usage", async () => {
   const frameOf = (usage) =>
     `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "r", model: "gpt-x", output: [{ type: "reasoning", encrypted_content: "A".repeat(200_000) }], usage } })}\n\n`;
   const pieces = (text) => text.match(/[\s\S]{1,16384}/g);
   let reply = streamed(pieces(frameOf({ input_tokens: 50, output_tokens: 7, input_tokens_details: { cached_tokens: 30 } })));
-  const { usage, call, stop } = await start(() => reply);
+  const { usage, call, metrics, stop } = await start(() => reply);
   try {
     await (await call("main", "POST", "/openai-codex/codex/responses", "{}")).text();
     await until(() => usage.rows().length === 1, "a row");
-    assert.deepEqual(usage.rows(), [row({ egressor: "main", upstream: "openai-codex", model: "gpt-x", input: 50, cached: 30, output: 7 })]);
+    assert.deepEqual(usage.rows(), [row({ egressor: "main", upstream: "openai-codex", input: 50, cached: 30 })]);
 
     reply = streamed(pieces(frameOf(null)));
     await (await call("main", "POST", "/openai-codex/codex/responses", "{}")).text();
-    await until(() => usage.rows().length === 2, "an unknown row");
-    assert.deepEqual(usage.rows().map((entry) => [entry.model, entry.input, entry.requests]).sort(), [["gpt-x", 50, 1], ["unknown", 0, 1]]);
+    await until(async () => (await unknowns(metrics, "openai-codex")) === 1, "an unknown");
+    assert.deepEqual(usage.rows(), [row({ egressor: "main", upstream: "openai-codex", input: 50, cached: 30 })]);
   } finally {
     await stop();
   }
 });
 
-test("an oversized Codex final frame with long instructions before its model takes the model response.created named", async () => {
+test("an oversized Codex final frame after a long response.created still counts its usage", async () => {
   const response = { id: "r", instructions: "I".repeat(20_000), model: "gpt-x" };
   const created = `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { ...response, usage: null } })}\n\n`;
   const usage = { input_tokens: 50, output_tokens: 7, input_tokens_details: { cached_tokens: 30 } };
@@ -312,18 +308,18 @@ test("an oversized Codex final frame with long instructions before its model tak
   try {
     await (await call("main", "POST", "/openai-codex/codex/responses", "{}")).text();
     await until(() => record.rows().length === 1, "a row");
-    assert.deepEqual(record.rows(), [row({ egressor: "main", upstream: "openai-codex", model: "gpt-x", input: 50, cached: 30, output: 7 })]);
+    assert.deepEqual(record.rows(), [row({ egressor: "main", upstream: "openai-codex", input: 50, cached: 30 })]);
   } finally {
     await stop();
   }
 });
 
-test("a tapped reply with no body counts the request as unknown", async () => {
-  const { usage, call, stop } = await start(() => new Response(null, { status: 200 }));
+test("a tapped reply with no body records nothing and counts as unknown", async () => {
+  const { usage, call, metrics, stop } = await start(() => new Response(null, { status: 200 }));
   try {
     await (await call("steve", "POST", "/openrouter/api/v1/chat/completions", "{}")).text();
-    await until(() => usage.rows().length === 1, "a row");
-    assert.deepEqual(usage.rows(), [row({ egressor: "steve", upstream: "openrouter", model: "unknown" })]);
+    await until(async () => (await unknowns(metrics)) === 1, "an unknown");
+    assert.deepEqual(usage.rows(), []);
   } finally {
     await stop();
   }
@@ -331,12 +327,11 @@ test("a tapped reply with no body counts the request as unknown", async () => {
 
 test("a non-streamed reply over 64 KB is unknown", async () => {
   const big = JSON.stringify({ model: "a/b", pad: "x".repeat(70_000), usage: { prompt_tokens: 1, completion_tokens: 1 } });
-  const { usage, call, stop } = await start(() => new Response(big));
+  const { usage, call, metrics, stop } = await start(() => new Response(big));
   try {
     assert.equal((await (await call("steve", "POST", "/openrouter/api/v1/chat/completions", "{}")).text()).length, big.length);
-    await until(() => usage.rows().length === 1, "a row");
-    assert.equal(usage.rows()[0].model, "unknown");
-    assert.equal(usage.rows()[0].input, 0);
+    await until(async () => (await unknowns(metrics)) === 1, "an unknown");
+    assert.deepEqual(usage.rows(), []);
   } finally {
     await stop();
   }
@@ -355,14 +350,14 @@ test("a stream with a frame over 64 KB still finds the usage after it", async ()
   }
 });
 
-test("rows add up per day, egressor, upstream and model; cost stays null until one is reported", async () => {
+test("rows add up per day, egressor and upstream", async () => {
   const { usage, call, stop } = await start(() =>
     streamed([sse(data({ model: "a/b", usage: { prompt_tokens: 10, completion_tokens: 1, cached_tokens: 0 } }))]),
   );
   try {
     for (let i = 0; i < 2; i += 1) await (await call("pi", "POST", "/openrouter/api/v1/chat/completions", "{}")).text();
-    await until(() => usage.rows()[0]?.requests === 2, "two requests");
-    assert.deepEqual(usage.rows(), [row({ egressor: "pi", upstream: "openrouter", model: "a/b", requests: 2, input: 20, output: 2 })]);
+    await until(() => usage.rows()[0]?.input === 20, "two replies");
+    assert.deepEqual(usage.rows(), [row({ egressor: "pi", upstream: "openrouter", input: 20 })]);
   } finally {
     await stop();
   }
@@ -375,9 +370,8 @@ test("rows survive a restart, and a file of another version starts empty with on
   try {
     const first = await openUsage(file, { now: () => new Date(2026, 0, 15, 12), warn: (line) => lines.push(line) });
     assert.equal(lines.length, 1, "a missing file starts empty with one line");
-    first.record("pi", "openrouter", { model: "a/b", input: 5, cached: 1, output: 2, cost: 0.25 });
-    first.record("pi", "openrouter", null);
-    first.reply("codex", 200, { "x-codex-primary-used-percent": "42.5" }, { headers: { "5h": "x-codex-primary-used-percent" } });
+    first.record("pi", "openrouter", result({ input: 5, cached: 1, output: 2, credit: 0.25, byok: 1 }));
+    first.reply("codex", 200, { "5h": { used: 42.5, seconds: 18_000, resetsAt: Date.parse("2026-01-15T14:00:00.000Z") } });
     first.renewed("codex");
     assert.equal(await first.save(), true);
     first.close();
@@ -399,10 +393,10 @@ test("rows survive a restart, and a file of another version starts empty with on
   }
 });
 
-test("a credential record that is not strictly shaped makes the file foreign, and so does a version 2 file", async () => {
+test("a row or credential record that is not strictly shaped makes the file foreign, and so does a version 4 file", async () => {
   const dir = await mkdtemp(join(tmpdir(), "egress-usage-"));
   const file = join(dir, "usage.json");
-  const good = { credential: "codex", status: 200, at: "2026-01-15T11:00:00.000Z", renewed: "2026-01-15T10:00:00.000Z", windows: { "5h": 1 }, windowsAt: "2026-01-15T10:30:00.000Z" };
+  const good = { credential: "codex", status: 200, at: "2026-01-15T11:00:00.000Z", renewed: "2026-01-15T10:00:00.000Z", windows: { "5h": { used: 1, seconds: 18_000, resetsAt: "2026-01-15T12:00:00.000Z" } }, windowsAt: "2026-01-15T10:30:00.000Z" };
   const bad = [
     { ...good, at: 1768474800000 },
     { ...good, at: "not a time" },
@@ -413,7 +407,11 @@ test("a credential record that is not strictly shaped makes the file foreign, an
     { ...good, renewed: "not a time" },
     { ...good, windows: [1] },
     { ...good, windows: null },
-    { ...good, windows: { "5h": "1" } },
+    { ...good, windows: { "5h": 1 } },
+    { ...good, windows: { "5h": { used: "1", seconds: 18_000 } } },
+    { ...good, windows: { "5h": { used: 1 } } },
+    { ...good, windows: { "5h": { used: 1, seconds: 18_000, resetsAt: "soon" } } },
+    { ...good, windows: { "5h": { used: 1, seconds: 18_000, extra: 1 } } },
     { ...good, credential: 7 },
     { ...good, extra: true },
     { ...good, at: "2026-01-15T11:00:00Z" },
@@ -425,14 +423,20 @@ test("a credential record that is not strictly shaped makes the file foreign, an
   ];
   try {
     for (const [credentials, kept] of [[[good], 1], [[{ credential: "claude", renewed: good.renewed }], 1], [[good, { credential: "codex", renewed: good.renewed }], 0], [[], 0], ...bad.map((record) => [[good, record], 0])]) {
-      await writeFile(file, JSON.stringify({ version: 3, rows: [], credentials }));
+      await writeFile(file, JSON.stringify({ version: 5, rows: [], credentials }));
       const lines = [];
       const usage = await openUsage(file, { warn: (line) => lines.push(line) });
       assert.equal(usage.credentials().length, kept, JSON.stringify(credentials));
       assert.equal(lines.length, kept === 0 && credentials.length > 0 ? 1 : 0);
       usage.close();
     }
-    await writeFile(file, JSON.stringify({ version: 2, rows: [], headroom: [] }));
+    for (const rows of [[row({ egressor: "pi", upstream: "openrouter", model: "a/b" })], [row({ egressor: "pi", upstream: "openrouter", credit: null })]]) {
+      await writeFile(file, JSON.stringify({ version: 5, rows, credentials: [] }));
+      const usage = await openUsage(file, { warn: () => {} });
+      assert.deepEqual(usage.rows(), [], JSON.stringify(rows));
+      usage.close();
+    }
+    await writeFile(file, JSON.stringify({ version: 4, rows: [], credentials: [] }));
     const lines = [];
     const usage = await openUsage(file, { warn: (line) => lines.push(line) });
     assert.deepEqual(lines, [`usage file ${file} starts empty (version)`]);
@@ -448,9 +452,9 @@ test("rows older than 90 days are pruned from memory and the file at each write;
   try {
     let today = new Date(2026, 5, 1, 12);
     const usage = createUsage({ file, now: () => today });
-    usage.record("pi", "openrouter", null);
+    usage.record("pi", "openrouter", result({ input: 1 }));
     today = new Date(2026, 8, 1, 12);
-    usage.record("pi", "openrouter", null);
+    usage.record("pi", "openrouter", result({ input: 1 }));
     assert.equal(usage.rows().length, 2);
     await usage.save();
     usage.close();
@@ -470,7 +474,7 @@ test("a failed write is counted and logged, keeps the rows, and the next write l
   const lines = [];
   try {
     const usage = createUsage({ file, warn: (line) => lines.push(line) });
-    usage.record("pi", "openrouter", { model: "a/b", input: 1, cached: 0, output: 1, cost: null });
+    usage.record("pi", "openrouter", result({ input: 1 }));
     assert.equal(await usage.save(), false);
     assert.equal(usage.failedSaves(), 1);
     assert.match(lines[0], /ENOENT/);
@@ -496,12 +500,12 @@ test("the timer saves on its own and close() stops it", async () => {
   const file = join(dir, "usage.json");
   try {
     const usage = createUsage({ file, every: 20 });
-    usage.record("pi", "openrouter", null);
+    usage.record("pi", "openrouter", result({ input: 1 }));
     await until(() => readFile(file, "utf8").then(() => true, () => false), "the first timed save");
     usage.close();
     await new Promise((resolve) => setTimeout(resolve, 60));
     await rm(file);
-    usage.record("pi", "openrouter", null);
+    usage.record("pi", "openrouter", result({ input: 1 }));
     await new Promise((resolve) => setTimeout(resolve, 80));
     assert.deepEqual(await readdir(dir), []);
   } finally {
@@ -513,21 +517,47 @@ test("headroom headers on any status, even a 429, set the gauge by credential an
   let reply;
   const { usage, call, metrics, stop } = await start(() => reply);
   try {
-    reply = new Response("{}", { status: 429, headers: { "x-codex-primary-used-percent": "42.5", "x-codex-secondary-used-percent": "nan" } });
+    // A free plan's headers as Codex sent them on 2026-12-02: one 30-day primary window, the secondary reported with length 0.
+    reply = new Response("{}", {
+      status: 429,
+      headers: {
+        "x-codex-plan-type": "free",
+        "x-codex-primary-used-percent": "6",
+        "x-codex-primary-window-minutes": "43200",
+        "x-codex-primary-reset-after-seconds": "2299720",
+        "x-codex-primary-reset-at": "1798525728",
+        "x-codex-secondary-used-percent": "0",
+        "x-codex-secondary-window-minutes": "0",
+        "x-codex-secondary-reset-after-seconds": "0",
+        "x-codex-secondary-reset-at": "",
+      },
+    });
     assert.equal((await call("main", "POST", "/openai-codex/codex/responses", "{}")).status, 429);
     reply = new Response("{}", { status: 429, headers: { "anthropic-ratelimit-unified-5h-utilization": "0.37", "anthropic-ratelimit-unified-7d-utilization": "0.9" } });
     assert.equal((await call("main", "POST", "/anthropic/v1/messages", "{}")).status, 429);
     const body = await metrics();
     assert.match(body, /^# TYPE egress_credential_headroom gauge$/m);
-    assert.match(body, /^egress_credential_headroom\{credential="codex",window="5h"\} 42.5$/m);
-    assert.equal(body.includes('credential="codex",window="7d"'), false, "a non-numeric value is not kept");
+    assert.match(body, /^egress_credential_headroom\{credential="codex",window="30d"\} 6$/m);
+    assert.deepEqual(usage.seen("codex").windows, { "30d": { used: 6, seconds: 2_592_000, resetsAt: "2026-12-29T06:28:48.000Z" } }, "a window of length 0 is no window");
     assert.match(body, /^egress_credential_headroom\{credential="claude",window="5h"\} 37$/m);
     assert.match(body, /^egress_credential_headroom\{credential="claude",window="7d"\} 90$/m);
     assert.equal(usage.rows().length, 0, "a 429 is not usage");
 
-    reply = new Response("{}", { status: 200, headers: { "x-codex-primary-used-percent": "50" } });
+    reply = new Response("{}", { status: 200, headers: { "x-codex-primary-used-percent": "50", "x-codex-primary-window-minutes": "43200", "x-codex-primary-reset-at": "1798525728" } });
     await call("main", "POST", "/openai-codex/codex/responses", "{}");
-    assert.match(await metrics(), /^egress_credential_headroom\{credential="codex",window="5h"\} 50$/m);
+    assert.match(await metrics(), /^egress_credential_headroom\{credential="codex",window="30d"\} 50$/m);
+  } finally {
+    await stop();
+  }
+});
+
+test("every Codex slot the headers name is a window, named by its length, the second of one length by its slot", async () => {
+  const slot = (name, used, minutes) => ({ [`x-codex-${name}-used-percent`]: String(used), [`x-codex-${name}-window-minutes`]: String(minutes), [`x-codex-${name}-reset-at`]: "1798525728" });
+  const { usage, call, stop } = await start(() => new Response("{}", { status: 200, headers: { ...slot("primary", 20, 300), ...slot("secondary", 55, 10080), ...slot("tertiary", 5, 300) } }));
+  try {
+    await call("main", "GET", "/openai-codex/codex/models");
+    assert.deepEqual(Object.keys(usage.seen("codex").windows), ["5h", "7d", "5h tertiary"]);
+    assert.equal(usage.seen("codex").windows["5h tertiary"].used, 5);
   } finally {
     await stop();
   }
@@ -545,9 +575,9 @@ test("SIGTERM writes usage.json beside the state file and exits 0", async () => 
   const state = await stateFile(fixtureState());
   const dir = join(state, "..");
   const file = join(dir, "usage.json");
-  const seeded = row({ day: "2999-01-01", egressor: "pi", upstream: "openrouter", model: "a/b", requests: 3, input: 9 });
-  const stale = row({ day: "2000-01-01", egressor: "pi", upstream: "openrouter", model: "a/b" });
-  await writeFile(file, JSON.stringify({ version: 3, rows: [stale, seeded], credentials: [] }));
+  const seeded = row({ day: "2999-01-01", egressor: "pi", upstream: "openrouter", input: 9 });
+  const stale = row({ day: "2000-01-01", egressor: "pi", upstream: "openrouter" });
+  await writeFile(file, JSON.stringify({ version: 5, rows: [stale, seeded], credentials: [] }));
   const port = await freePort();
   const child = spawn(process.execPath, [SERVER], {
     env: { PATH: process.env.PATH, EGRESS_PORT: String(port), EGRESS_HOST: "127.0.0.1", EGRESS_STATE_FILE: state },
@@ -561,7 +591,7 @@ test("SIGTERM writes usage.json beside the state file and exits 0", async () => 
     );
     child.kill("SIGTERM");
     assert.deepEqual(await exited, { code: 0, signal: null });
-    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { version: 3, rows: [seeded], credentials: [] });
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { version: 5, rows: [seeded], credentials: [] });
   } finally {
     child.kill("SIGKILL");
     await rm(dir, { recursive: true, force: true });

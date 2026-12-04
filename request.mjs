@@ -1,4 +1,5 @@
 import { permitted } from "./kit.mjs";
+import { holding } from "./state.mjs";
 import { UPSTREAMS } from "./upstreams.mjs";
 
 const UNSAFE = /\s|\\|\.\.|%2e|%2f|%5c|%00/i;
@@ -19,7 +20,7 @@ export function authorize(state, egressor, method, url) {
   if (rest === "" || rest.startsWith("?") || rest.startsWith("/")) return BAD;
   const resolved = new URL(rest, upstream.origin + upstream.base);
   if (resolved.origin !== upstream.origin || !resolved.pathname.startsWith(upstream.base)) return BAD;
-  const grant = state.grants[egressor]?.[upstream.id];
+  const grant = holding(state, egressor, upstream);
   if (!grant) return { kind: "deny", upstream };
   const allowed = grant.permissions.some((name) => permitted(upstream.permissions[name], method, rest));
   if (!allowed) return { kind: "deny", upstream };

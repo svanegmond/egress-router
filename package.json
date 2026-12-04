@@ -1,9 +1,9 @@
 {
   "name": "egress-router",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
-  "description": "Credential egress proxy with grant policy, OAuth refresh, and Prometheus metrics",
+  "description": "Credential egress router with grants, OAuth, an operator console, and metrics",
   "engines": {
     "node": ">=22"
   },

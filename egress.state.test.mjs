@@ -97,11 +97,11 @@ test("the router refuses to start on a missing, unreadable or invalid state file
     ["/nonexistent/state.json", /unreadable \(ENOENT\)/],
     [await stateFile(fixtureState((state) => { state.egressors.pi.key = EGRESSOR_KEYS.main; })), /egressor main and egressor pi hold the same value/],
     [await stateFile(fixtureState((state) => { state.credentials.codex.expires = "soon"; })), /credentials\.codex\.expires: must be a number/],
-    [await stateFile(fixtureState((state) => { delete state.googleClient; })), /credentials\.google-laneway\.issuer: issuer google is not configured/],
+    [await stateFile(fixtureState((state) => { delete state.googleClient; })), /credentials\.google-work\.issuer: issuer google is not configured/],
     [await stateFile(fixtureState((state) => { state.googleClient.clientSecret = ""; })), /googleClient\.clientSecret: must be a non-empty string/],
-    [await stateFile(fixtureState((state) => { state.grants.pi.openrouter.permissions = ["admin"]; })), /grants\.pi\.openrouter\.permissions: unknown permission "admin"/],
+    [await stateFile(fixtureState((state) => { state.grants.pi.openrouter.upstreams.openrouter = ["admin"]; })), /grants\.pi\.openrouter\.upstreams\.openrouter: unknown permission "admin"/],
     [await stateFile(fixtureState((state) => { state.issuers = { google: { clientId: "issuer-id", clientSecret: "issuer-secret" } }; })), /state\.issuers: unknown field/],
-    [await stateFile(fixtureState((state) => { state.credentials["google-laneway"].clientId = "legacy-id"; })), /credentials\.google-laneway\.clientId: unknown field/],
+    [await stateFile(fixtureState((state) => { state.credentials["google-work"].clientId = "legacy-id"; })), /credentials\.google-work\.clientId: unknown field/],
   ];
   for (const [file, cause] of cases) {
     const result = start(file);

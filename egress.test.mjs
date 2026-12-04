@@ -21,13 +21,13 @@ const {
   "openrouter-steve": STEVE_KEY,
   "openrouter-unlimiter": UNLIMITER_KEY,
   "openrouter-pi": PI_KEY,
-  "openrouter-laneway": LANEWAY_KEY,
+  "openrouter-work": SAMPLE_KEY,
   "opencode-pi": OPENCODE_GO_KEY,
 } = KEYS;
 const WRONG_EGRESSOR_KEY = "wrongegressorkeyxx";
 
 /** The key the router sends for an egressor's grant on an upstream. */
-const keyFor = (state, egressor, upstream) => state.credentials[state.grants[egressor][upstream].credential].key;
+const keyFor = (state, egressor, issuer) => state.credentials[state.grants[egressor][issuer].credential].key;
 
 const loaded = (edit) => validate(fixtureState(edit));
 
@@ -45,7 +45,7 @@ async function readFetchBody(body) {
 
 test("the state is valid only when egressor keys, the metrics key and credential keys all differ, and names the holders, not the values", () => {
   const state = loaded();
-  assert.deepEqual(Object.keys(state.egressors), ["steve", "unlimiter", "main", "pi", "laneway"]);
+  assert.deepEqual(Object.keys(state.egressors), ["steve", "unlimiter", "main", "pi", "work"]);
 
   const refused = (edit, message) => assert.throws(() => loaded(edit), (err) => {
     assert.match(err.message, message);
@@ -80,9 +80,9 @@ test("policy: what each egressor can reach", async () => {
   const { server, base } = await start();
   try {
     const status = async (egressor, path) => (await fetch(`${base}${path}`, { headers: { authorization: `Bearer ${EGRESSOR_KEYS[egressor]}` } })).status;
-    assert.equal(await status("laneway", "/openrouter/api/v1/models"), 200);
-    assert.equal(await status("laneway", "/openai-codex/codex/responses"), 403);
-    assert.equal(await status("laneway", "/anthropic/v1/messages"), 403);
+    assert.equal(await status("work", "/openrouter/api/v1/models"), 200);
+    assert.equal(await status("work", "/openai-codex/codex/responses"), 403);
+    assert.equal(await status("work", "/anthropic/v1/messages"), 403);
     assert.equal(await status("steve", "/opencode-go/zen/go/v1/models"), 403);
   } finally {
     await server.close();
@@ -91,14 +91,14 @@ test("policy: what each egressor can reach", async () => {
 
 test("OpenCode Go upstream sends the router key and forwards only granted paths", async () => {
   const config = loaded((state) => {
-    state.grants = { pi: { "opencode-go": { permissions: ["use"], credential: "opencode-pi" } } };
+    state.grants = { pi: { opencode: { credential: "opencode-pi", upstreams: { "opencode-go": ["use"] } } } };
   });
   const hit = authorize(config, "pi", "POST", "/opencode-go/zen/go/v1/chat/completions");
   const request = new Readable({ read() { this.push(null); } });
   request.headers = { authorization: "Bearer caller-key", "content-type": "application/json" };
   request.body = request;
   let sent;
-  const response = await forward(target(hit, { token: keyFor(config, "pi", "opencode-go") }), request, async (url, options) => {
+  const response = await forward(target(hit, { token: keyFor(config, "pi", "opencode") }), request, async (url, options) => {
     sent = { url, headers: options.headers };
     return new Response("ok");
   });
@@ -137,13 +137,13 @@ test("origin-form /openrouter/api/v1 is forwarded and malformed or out-of-base t
 test("authorize names the egressor's own credential for each grant", async () => {
   const config = loaded();
   const names = {};
-  for (const egressor of ["main", "steve", "unlimiter", "pi", "laneway"]) {
+  for (const egressor of ["main", "steve", "unlimiter", "pi", "work"]) {
     const decision = authorize(config, egressor, "GET", "/openrouter/api/v1/models");
     assert.equal(decision.kind, "forward");
     assert.equal(decision.upstream.id, "openrouter");
     names[egressor] = decision.credential;
   }
-  assert.deepEqual(names, { main: "openrouter-main", steve: "openrouter-steve", unlimiter: "openrouter-unlimiter", pi: "openrouter-pi", laneway: "openrouter-laneway" });
+  assert.deepEqual(names, { main: "openrouter-main", steve: "openrouter-steve", unlimiter: "openrouter-unlimiter", pi: "openrouter-pi", work: "openrouter-work" });
   assert.equal(authorize(config, "main", "POST", "/openrouter/api/v1/chat/completions").path, "api/v1/chat/completions");
   assert.equal(authorize(config, "main", "POST", "/openrouter/api/v1/v1/messages?beta=true").path, "api/v1/messages?beta=true");
   assert.equal(authorize(config, "main", "POST", "/openrouter/api/v1/v1/messagesX").path, "api/v1/v1/messagesX");

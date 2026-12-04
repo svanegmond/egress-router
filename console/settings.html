@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings · egress router</title>
+<link rel="stylesheet" href="/console/console.css">
+<style>
+  .settings { display: grid; gap: 16px; max-width: 760px; }
+  .setting { display: flex; gap: 20px; align-items: center; padding: 16px 20px; }
+  .setting .grow { display: grid; gap: 4px; }
+</style>
+</head>
+<body>
+<main id="content" class="page"></main>
+<script src="/console/snapshot.js"></script>
+<script src="/console/console.js"></script>
+<script>
+"use strict";
+mountChrome("settings", "Settings");
+
+const grantCount = (grants) => Object.values(grants ?? {}).reduce((n, held) => n + Object.keys(held).length, 0);
+const counts = ({ egressors, credentials, grants }) => `${egressors} egressors · ${credentials} credentials · ${grants} grants`;
+const here = { egressors: S.egressors.length, credentials: S.credentials.filter((c) => c.kind !== null).length, grants: grantCount(S.grants) };
+
+$("#content").innerHTML = `<div class="head"><h1 class="grow">Settings</h1></div>
+  <div class="settings">
+    <section class="card setting"><div class="grow"><h2>Export</h2><p class="dim small">The whole state.json, secrets included: ${counts(here)}.</p></div>${btn("Export", { attrs: "data-export" })}</section>
+    <section class="card setting"><div class="grow"><h2>Import</h2><p class="dim small">${S.fresh ? "Load an exported state.json into this fresh router." : "Needs a fresh router, with no egressors and no credentials."}</p></div>${btn("Choose file", { attrs: `data-import${S.fresh ? "" : " disabled"}` })}<input type="file" accept="application/json,.json" data-file hidden></section>
+    <section class="card setting"><div class="grow"><h2>Console password</h2><p class="dim small">To change it, remove <code>console-password</code> beside <code>state.json</code>; the next visit sets a new one.</p></div></section>
+  </div>`;
+
+$("[data-export]").addEventListener("click", () => {
+  const m = openModal(`<h2 id="modal-title">Export state.json</h2>
+    <label class="field"><span>Console password</span><input class="input" data-pw type="password" autocomplete="current-password"></label><p class="err" data-err role="alert"></p>
+    <div class="actions">${btn("Cancel", { cls: "ghost", attrs: "data-close" })}${btn("Export", { cls: "primary", attrs: "data-go" })}</div>`);
+  $("[data-go]", m).addEventListener("click", async () => {
+    const saved = await attempt(m, async () => {
+      const res = await post("export", { password: $("[data-pw]", m).value });
+      const body = await res.json();
+      if (!res.ok || typeof body.error === "string") throw new Error(body.error ?? "export failed");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(body)], { type: "application/json" }));
+      link.download = "egress-state.json";
+      link.click();
+      URL.revokeObjectURL(link.href);
+    });
+    if (saved) closeOverlays();
+  });
+});
+
+$("[data-import]").addEventListener("click", () => $("[data-file]").click());
+$("[data-file]").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  let state;
+  try {
+    state = JSON.parse(await file.text());
+  } catch {
+    return toast("That file is not JSON");
+  }
+  const m = openModal(`<h2 id="modal-title">Import ${esc(file.name)}?</h2>
+    <p>It holds ${counts({ egressors: Object.keys(state.egressors ?? {}).length, credentials: Object.keys(state.credentials ?? {}).length, grants: grantCount(state.grants) })}.</p><p class="err" data-err role="alert"></p>
+    <div class="actions">${btn("Cancel", { cls: "ghost", attrs: "data-close" })}${btn("Import", { cls: "primary", attrs: "data-go" })}</div>`);
+  $("[data-go]", m).addEventListener("click", async () => { if (await attempt(m, () => api("import", { state }))) reloadDone("Imported"); });
+});
+</script>
+</body>
+</html>

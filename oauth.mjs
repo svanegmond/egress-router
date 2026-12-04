@@ -1,4 +1,5 @@
-import { accountHeaders, bearer, windowsOf } from "./upstreams.mjs";
+import { accountHeaders, bearer } from "./upstreams.mjs";
+import { DAY, HOUR, numeric, timeOf, windowsOf } from "./windows.mjs";
 
 const MARGIN_MS = 120_000;
 const REFRESH_TIMEOUT_MS = 15_000;
@@ -20,8 +21,7 @@ export const GOOGLE_SCOPES = Object.freeze([
  * answers with an access token only.
  * `check(value)` turns the login's current `{ token, accountId? }` into the one free, non-billable, authenticated
  * request a bad login fails, `{ url, method?, headers, body? }` (see `KEY_ISSUERS` in upstreams.mjs). `windows(body)`, when
- * present, reads the subscription windows from that check's parsed 2xx reply body: `{ "5h"?, "7d"? }` as percent used,
- * only the numbers it finds.
+ * present, reads the subscription windows from that check's parsed 2xx reply body (see `windows.mjs`).
  */
 export const OAUTH_ISSUERS = Object.freeze({
   google: Object.freeze({
@@ -46,7 +46,15 @@ export const OAUTH_ISSUERS = Object.freeze({
   openai: Object.freeze({
     url: "https://auth.openai.com/oauth/token",
     check: (value) => ({ url: "https://chatgpt.com/backend-api/wham/usage", headers: accountHeaders(value) }),
-    windows: (body) => windowsOf({ "5h": body?.rate_limit?.primary_window?.used_percent, "7d": body?.rate_limit?.secondary_window?.used_percent }),
+    // `rate_limit` holds each window as `<slot>_window: { used_percent, limit_window_seconds, reset_at }` (epoch seconds),
+    // seen on 2026-12-02 as `primary_window` and `secondary_window: null` on a free plan; every `_window` key is read.
+    windows: (body) =>
+      windowsOf(Object.entries(body?.rate_limit ?? {}).flatMap(([key, entry]) => /^(.+)_window$/.exec(key)?.slice(1).map((slot) => ({
+        used: numeric(entry?.used_percent),
+        seconds: numeric(entry?.limit_window_seconds),
+        resetsAt: numeric(entry?.reset_at) * 1000,
+        slot,
+      })) ?? [])),
     encode: (refresh) => ({
       type: "application/x-www-form-urlencoded",
       body: new URLSearchParams({
@@ -59,7 +67,15 @@ export const OAUTH_ISSUERS = Object.freeze({
   anthropic: Object.freeze({
     url: "https://platform.claude.com/v1/oauth/token",
     check: (value) => ({ url: "https://api.anthropic.com/api/oauth/usage", headers: { ...bearer(value), "anthropic-beta": "oauth-2025-04-20" } }),
-    windows: (body) => windowsOf({ "5h": body?.five_hour?.utilization, "7d": body?.seven_day?.utilization }),
+    // Each window is `five_hour` or `seven_day`, optionally `_<scope>` (`seven_day_opus`, `seven_day_sonnet`, ...), holding
+    // `utilization` (a percent) and `resets_at` (ISO); seen on 2026-12-02 with the scoped ones null. Every such key is read.
+    windows: (body) =>
+      windowsOf(Object.entries(body ?? {}).flatMap(([key, entry]) => {
+        const found = /^(five_hour|seven_day)(?:_(.+))?$/.exec(key);
+        if (!found || entry === null || typeof entry !== "object") return [];
+        const seconds = found[1] === "five_hour" ? 5 * HOUR : 7 * DAY;
+        return [{ used: numeric(entry.utilization), seconds, resetsAt: timeOf(entry.resets_at), ...(found[2] && { name: `${found[1] === "five_hour" ? "5h" : "7d"} ${found[2]}` }) }];
+      })),
     encode: (refresh) => ({
       type: "application/json",
       body: JSON.stringify({
@@ -79,13 +95,18 @@ export class OAuthUnavailable extends Error {
 }
 
 export function jwtAccountId(token) {
+  if (typeof token !== "string") return undefined;
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return undefined;
+  let payload;
   try {
-    const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
-    const id = payload?.["https://api.openai.com/auth"]?.chatgpt_account_id;
-    return typeof id === "string" && id ? id : undefined;
+    payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
   } catch {
+    // Non-JWT opaque token that happens to contain two dots; never log token contents.
     return undefined;
   }
+  const id = payload?.["https://api.openai.com/auth"]?.chatgpt_account_id;
+  return typeof id === "string" && id ? id : undefined;
 }
 
 /**
@@ -101,7 +122,7 @@ export function createOAuth({
   refreshTimeoutMs = REFRESH_TIMEOUT_MS,
   failureTtlMs = FAILURE_TTL_MS,
   // Called once per actual refresh attempt (not for cache hits or a replayed cached failure) with the credential
-  // name (`codex`, `claude`, `google-laneway`) and "success" or "failure".
+  // name (`codex`, `claude`, `google-work`) and "success" or "failure".
   onRefresh = () => {},
 }) {
   const flights = new Map();
@@ -146,10 +167,22 @@ export function createOAuth({
       throw new OAuthUnavailable(name, "refresh unreachable");
     }
     if (!res.ok) throw new OAuthUnavailable(name, `refresh rejected ${res.status}`);
-    const data = await res.json().catch(() => null);
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      throw new OAuthUnavailable(name, "refresh response malformed: non-JSON");
+    }
     const rotates = spec.rotates !== false;
-    if (!data?.access_token || (rotates && !data.refresh_token) || typeof data.expires_in !== "number") {
-      throw new OAuthUnavailable(name, "refresh response malformed");
+    if (!data || typeof data !== "object") {
+      throw new OAuthUnavailable(name, "refresh response malformed: not an object");
+    }
+    const missing = [];
+    if (!data.access_token) missing.push("access_token");
+    if (rotates && !data.refresh_token) missing.push("refresh_token");
+    if (typeof data.expires_in !== "number") missing.push("expires_in");
+    if (missing.length > 0) {
+      throw new OAuthUnavailable(name, `refresh response malformed: missing ${missing.join(",")}`);
     }
     const next = {
       ...entry,

@@ -2,7 +2,7 @@ import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { assertDistinct } from "./kit.mjs";
 import { OAUTH_ISSUERS } from "./oauth.mjs";
-import { KEY_ISSUERS, upstreamById } from "./upstreams.mjs";
+import { KEY_ISSUERS, UPSTREAMS, upstreamById } from "./upstreams.mjs";
 
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const KEY = /^[A-Za-z0-9_-]{16,}$/;
@@ -56,18 +56,33 @@ function credential(value, where) {
   throw new Error(`${where}.kind: must be "key" or "oauth"`);
 }
 
-function grant(value, where, upstreamId) {
-  const upstream = upstreamById(upstreamId);
-  if (!upstream) throw new Error(`${where}: unknown upstream`);
-  object(value, where, ["permissions", "credential"]);
-  if (!Array.isArray(value.permissions) || value.permissions.length === 0) throw new Error(`${where}.permissions: needs at least one permission`);
-  for (const permission of value.permissions) {
-    if (!Object.hasOwn(upstream.permissions, permission)) {
-      throw new Error(`${where}.permissions: unknown permission "${permission}" (expected ${Object.keys(upstream.permissions).join(", ")})`);
+/** The issuers some upstream declares; a grant is keyed by one. */
+const ISSUERS = new Set(UPSTREAMS.map((upstream) => upstream.issuer));
+
+/**
+ * One grant: an egressor's access through one issuer, `{ credential, upstreams: { <upstream id>: [permission, ...] } }`.
+ * Every upstream it lists must be that issuer's, and each holds at least one of its declared permissions (kept in
+ * declared order). A grant holds at least one upstream, so revoking the last one removes the grant.
+ */
+function grant(value, where, issuer) {
+  if (!ISSUERS.has(issuer)) throw new Error(`${where}: unknown issuer`);
+  object(value, where, ["credential", "upstreams"]);
+  const credential = text(value.credential, `${where}.credential`, NAME, "must be a credential name");
+  if (!plain(value.upstreams) || Object.keys(value.upstreams).length === 0) throw new Error(`${where}.upstreams: needs at least one upstream`);
+  const upstreams = Object.fromEntries(Object.entries(value.upstreams).map(([upstreamId, permissions]) => {
+    const at = `${where}.upstreams.${upstreamId}`;
+    const upstream = upstreamById(upstreamId);
+    if (!upstream) throw new Error(`${at}: unknown upstream`);
+    if (upstream.issuer !== issuer) throw new Error(`${at}: ${upstreamId} is reached with ${upstream.issuer}, not ${issuer}`);
+    if (!Array.isArray(permissions) || permissions.length === 0) throw new Error(`${at}: needs at least one permission`);
+    for (const permission of permissions) {
+      if (!Object.hasOwn(upstream.permissions, permission)) {
+        throw new Error(`${at}: unknown permission "${permission}" (expected ${Object.keys(upstream.permissions).join(", ")})`);
+      }
     }
-  }
-  const held = Object.keys(upstream.permissions).filter((name) => value.permissions.includes(name));
-  return { permissions: held, credential: text(value.credential, `${where}.credential`, NAME, "must be a credential name") };
+    return [upstreamId, Object.keys(upstream.permissions).filter((name) => permissions.includes(name))];
+  }));
+  return { credential, upstreams };
 }
 
 /**
@@ -94,21 +109,25 @@ export function validate(state) {
   }
   const grants = named(state.grants, "grants", (value, where) => {
     if (!plain(value)) throw new Error(`${where}: must be an object`);
-    return Object.fromEntries(Object.entries(value).map(([upstreamId, spec]) => [upstreamId, grant(spec, `${where}.${upstreamId}`, upstreamId)]));
+    return Object.fromEntries(Object.entries(value).map(([issuer, spec]) => [issuer, grant(spec, `${where}.${issuer}`, issuer)]));
   });
   for (const [egressor, held] of Object.entries(grants)) {
     if (!Object.hasOwn(egressors, egressor)) throw new Error(`grants.${egressor}: no such egressor`);
-    for (const [upstreamId, { credential: name }] of Object.entries(held)) {
+    for (const [issuer, { credential: name }] of Object.entries(held)) {
       const found = Object.hasOwn(credentials, name) ? credentials[name] : undefined;
-      const needs = upstreamById(upstreamId).issuer;
-      if (found && found.issuer !== needs) {
-        throw new Error(`grants.${egressor}.${upstreamId}: credential ${name} is for ${found.issuer}, ${upstreamId} needs ${needs}`);
-      }
+      if (found && found.issuer !== issuer) throw new Error(`grants.${egressor}.${issuer}.credential: ${name} is for ${found.issuer}`);
     }
   }
   assertDistinct(Object.entries(credentials).flatMap(([name, entry]) => (entry.kind === "key" ? [[`credential ${name}`, entry.key]] : [])));
   assertDistinct([...(metricsKey === undefined ? [] : [["the metrics key", metricsKey]]), ...Object.entries(egressors).map(([id, { key }]) => [`egressor ${id}`, key])]);
   return { ...(metricsKey !== undefined && { metricsKey }), ...(googleClient !== undefined && { googleClient }), egressors, credentials, grants };
+}
+
+/** What an egressor holds on one upstream, `{ permissions, credential }`, or undefined. */
+export function holding(state, egressor, upstream) {
+  const grant = state.grants[egressor]?.[upstream.issuer];
+  const permissions = grant?.upstreams[upstream.id];
+  return permissions && { permissions, credential: grant.credential };
 }
 
 /** The credential names some grant names that the state does not hold, once each. */

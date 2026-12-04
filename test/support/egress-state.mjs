@@ -3,19 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openState } from "../../state.mjs";
 
-export const EGRESSOR_KEYS = { steve: "steveegressorkey1", unlimiter: "unlimiteregressors", main: "mainegressorkey123", pi: "piegressorkeyxxxx", laneway: "lanewayegressorkey" };
+export const EGRESSOR_KEYS = { steve: "steveegressorkey1", unlimiter: "unlimiteregressors", main: "mainegressorkey123", pi: "piegressorkeyxxxx", work: "sampleegressorkey" };
 export const METRICS_KEY = "metricsreaderkey1234567";
 export const KEYS = {
   "openrouter-steve": "sk-or-v1-steve-test-key",
   "openrouter-unlimiter": "sk-or-v1-unlimiter-test",
   "openrouter-main": "sk-or-v1-main-test",
   "openrouter-pi": "sk-or-v1-pi-test-key",
-  "openrouter-laneway": "sk-or-v1-laneway-test-key",
+  "openrouter-work": "sk-or-v1-work-test-key",
   "opencode-pi": "oc-test-opencode-go-key",
 };
 export const GOOGLE_CLIENT = { clientId: "client-id", clientSecret: "client-secret-value" };
 
-const use = (credential) => ({ permissions: ["use"], credential });
+/** A grant on an issuer whose upstreams each hold `use`: `use("claude", "anthropic")`. */
+const use = (credential, ...upstreams) => ({ credential, upstreams: Object.fromEntries(upstreams.map((id) => [id, ["use"]])) });
 
 /** An unexpired OAuth login: `login("anthropic", { access: "x" })`. */
 export function login(issuer, fields = {}) {
@@ -30,8 +31,8 @@ export function login(issuer, fields = {}) {
 }
 
 /**
- * A state shaped like the host's: the five egressors and their grants, a key per OpenRouter and OpenCode Go
- * credential, and a login each for Codex, Claude and Google. `edit(state)` changes it before it is returned.
+ * A fixture state with five egressors, provider keys, and OAuth logins for supported services.
+ * `edit(state)` changes it before it is returned.
  */
 export function fixtureState(edit = () => {}) {
   const state = {
@@ -42,20 +43,25 @@ export function fixtureState(edit = () => {}) {
       ...Object.fromEntries(Object.entries(KEYS).map(([name, key]) => [name, { kind: "key", issuer: name.startsWith("opencode") ? "opencode" : "openrouter", key }])),
       codex: login("openai"),
       claude: login("anthropic"),
-      "google-laneway": login("google"),
+      "google-work": login("google"),
     },
     grants: {
-      steve: { openrouter: use("openrouter-steve") },
-      unlimiter: { openrouter: use("openrouter-unlimiter"), "openai-codex": use("codex"), anthropic: use("claude") },
-      main: { openrouter: use("openrouter-main"), "openai-codex": use("codex"), anthropic: use("claude") },
-      pi: { openrouter: use("openrouter-pi"), "openai-codex": use("codex"), anthropic: use("claude"), "opencode-go": use("opencode-pi") },
-      laneway: {
-        openrouter: use("openrouter-laneway"),
-        "google-gmail": { permissions: ["read", "label", "drafts"], credential: "google-laneway" },
-        "google-drive": { permissions: ["read", "write", "share"], credential: "google-laneway" },
-        "google-docs": { permissions: ["read", "write"], credential: "google-laneway" },
-        "google-sheets": { permissions: ["read", "write"], credential: "google-laneway" },
-        "google-calendar": { permissions: ["read", "write"], credential: "google-laneway" },
+      steve: { openrouter: use("openrouter-steve", "openrouter") },
+      unlimiter: { openrouter: use("openrouter-unlimiter", "openrouter"), openai: use("codex", "openai-codex"), anthropic: use("claude", "anthropic") },
+      main: { openrouter: use("openrouter-main", "openrouter"), openai: use("codex", "openai-codex"), anthropic: use("claude", "anthropic") },
+      pi: { openrouter: use("openrouter-pi", "openrouter"), openai: use("codex", "openai-codex"), anthropic: use("claude", "anthropic"), opencode: use("opencode-pi", "opencode-go") },
+      work: {
+        openrouter: use("openrouter-work", "openrouter"),
+        google: {
+          credential: "google-work",
+          upstreams: {
+            "google-gmail": ["read", "label", "drafts"],
+            "google-drive": ["read", "write", "share"],
+            "google-docs": ["read", "write"],
+            "google-sheets": ["read", "write"],
+            "google-calendar": ["read", "write"],
+          },
+        },
       },
     },
   };

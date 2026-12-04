@@ -44,7 +44,7 @@ async function start(options = {}) {
       return new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } });
     }),
   });
-  return { server, seen, base: `http://127.0.0.1:${server.port}` };
+  return { server, store, seen, base: `http://127.0.0.1:${server.port}` };
 }
 
 async function metricsText(base, token) {
@@ -119,6 +119,10 @@ test("request counters and latency move with real traffic, labelled by egressor/
       assert.ok(infBucket && infBucket.value >= 1, `latency histogram did not record upstream=${upstream}`);
       assert.ok(find(rows, "egress_request_duration_seconds_count", { upstream })?.value >= 1);
     }
+    assert.ok(find(rows, "egress_phase_duration_seconds_count", { upstream: "openrouter", phase: "credential" })?.value >= 1);
+    assert.ok(find(rows, "egress_phase_duration_seconds_count", { upstream: "openrouter", phase: "upstream" })?.value >= 1);
+    assert.equal(find(rows, "egress_phase_duration_seconds_count", { upstream: "none", phase: "credential" }), undefined);
+    assert.equal(find(rows, "egress_inflight", { upstream: "openrouter" }), undefined);
 
     assert.equal(body.includes(MAIN_EGRESSOR_KEY), false);
     assert.equal(body.includes(STEVE_EGRESSOR_KEY), false);
@@ -186,20 +190,143 @@ test("/routes counts as outcome=list with upstream=none", async () => {
 });
 
 test("an unexpected failure answers 500, counts once as outcome=error, and /routes is not also counted as list", async () => {
-  const { server, base } = await start();
-  const read = Metrics.prototype.read;
+  const { server, store, base } = await start();
+  const get = store.get;
   try {
-    Metrics.prototype.read = () => {
-      throw new Error("snapshot failed");
-    };
+    store.get = () => ({
+      ...get(),
+      get grants() {
+        throw new Error("grants unreadable");
+      },
+    });
     const res = await fetch(`${base}/routes`, { headers: { authorization: `Bearer ${MAIN_EGRESSOR_KEY}` } });
     assert.equal(res.status, 500);
-    Metrics.prototype.read = read;
+    store.get = get;
     const rows = samples((await metricsText(base, METRICS_KEY)).body);
     assert.equal(find(rows, "egress_requests_total", { outcome: "error", status: "500" })?.value, 1);
     assert.equal(find(rows, "egress_requests_total", { outcome: "list" }), undefined);
   } finally {
-    Metrics.prototype.read = read;
+    store.get = get;
+    await server.close();
+  }
+});
+
+const encoder = new TextEncoder();
+
+function openRouterUsageStream() {
+  const frames = [
+    `data: ${JSON.stringify({ model: "a/b", choices: [{ delta: { content: "hi" } }], usage: null })}\n\n`,
+    `data: ${JSON.stringify({ model: "a/b", choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 40 }, cost: 0.002, is_byok: true, cost_details: { upstream_inference_cost: 0.03 } } })}\n\ndata: [DONE]\n\n`,
+  ];
+  let sent = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (sent < frames.length) controller.enqueue(encoder.encode(frames[sent++]));
+      else controller.close();
+    },
+  });
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+
+test("a tapped OpenRouter inference reply increments egress_tokens_total for input, cached and output, and egress_cost_total for credit and byok", async () => {
+  const { server, base } = await start({ fetch: async () => openRouterUsageStream() });
+  try {
+    const res = await fetch(`${base}/openrouter/api/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${EGRESSOR_KEYS.pi}` },
+      body: "{}",
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    const deadline = Date.now() + 3000;
+    let rows;
+    for (;;) {
+      rows = samples((await metricsText(base, METRICS_KEY)).body);
+      if (find(rows, "egress_tokens_total", { egressor: "pi", upstream: "openrouter", direction: "input" })) break;
+      if (Date.now() > deadline) throw new Error("timed out waiting for egress_tokens_total");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(find(rows, "egress_tokens_total", { egressor: "pi", upstream: "openrouter", direction: "input" })?.value, 100);
+    assert.equal(find(rows, "egress_tokens_total", { egressor: "pi", upstream: "openrouter", direction: "cached" })?.value, 40);
+    assert.equal(find(rows, "egress_tokens_total", { egressor: "pi", upstream: "openrouter", direction: "output" })?.value, 20);
+    const tokenRows = rows.filter((row) => row.metric === "egress_tokens_total");
+    assert.equal(tokenRows.length, 3);
+    for (const row of tokenRows) assert.equal(row.labels.model, undefined);
+    assert.equal(find(rows, "egress_cost_total", { egressor: "pi", upstream: "openrouter", kind: "credit" })?.value, 0.002);
+    assert.equal(find(rows, "egress_cost_total", { egressor: "pi", upstream: "openrouter", kind: "byok" })?.value, 0.03);
+    assert.equal(rows.some((row) => row.metric === "egress_allowance_total"), false, "OpenRouter reports no allowance");
+    assert.ok(find(rows, "egress_phase_duration_seconds_count", { upstream: "openrouter", phase: "ttft" })?.value >= 1);
+    assert.equal(find(rows, "egress_usage_unknown_total", { upstream: "openrouter" }), undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("inflight is 1 while an upstream body is held open and 0 after it ends", async () => {
+  let releaseBody;
+  const gate = new Promise((resolve) => {
+    releaseBody = resolve;
+  });
+  const { server, base } = await start({
+    fetch: async () => {
+      const body = new ReadableStream({
+        start(controller) {
+          gate.then(() => {
+            controller.enqueue(encoder.encode('{"ok":true}'));
+            controller.close();
+          });
+        },
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    const pending = fetch(`${base}/openrouter/api/v1/models`, { headers: { authorization: `Bearer ${MAIN_EGRESSOR_KEY}` } });
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      const rows = samples((await metricsText(base, METRICS_KEY)).body);
+      if (find(rows, "egress_inflight", { upstream: "openrouter" })?.value === 1) break;
+      if (Date.now() > deadline) throw new Error("timed out waiting for egress_inflight=1");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    releaseBody();
+    assert.equal((await pending).status, 200);
+    await pending.then((res) => res.text());
+    const after = samples((await metricsText(base, METRICS_KEY)).body);
+    assert.equal(find(after, "egress_inflight", { upstream: "openrouter" }), undefined);
+  } finally {
+    releaseBody();
+    await server.close();
+  }
+});
+
+test("a tapped inference reply the scanner cannot parse increments egress_usage_unknown_total", async () => {
+  const { server, base } = await start({
+    fetch: async () =>
+      new Response("data: not-json\n\n", {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+  });
+  try {
+    const res = await fetch(`${base}/openrouter/api/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${EGRESSOR_KEYS.pi}` },
+      body: "{}",
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    const deadline = Date.now() + 3000;
+    let rows;
+    for (;;) {
+      rows = samples((await metricsText(base, METRICS_KEY)).body);
+      if (find(rows, "egress_usage_unknown_total", { upstream: "openrouter" })) break;
+      if (Date.now() > deadline) throw new Error("timed out waiting for egress_usage_unknown_total");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(find(rows, "egress_usage_unknown_total", { upstream: "openrouter" })?.value, 1);
+    assert.equal(find(rows, "egress_tokens_total", { egressor: "pi", upstream: "openrouter", direction: "input" }), undefined);
+  } finally {
     await server.close();
   }
 });

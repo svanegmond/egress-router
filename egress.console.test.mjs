@@ -52,7 +52,7 @@ test("GET / redirects to the console", async () => {
 test("first run shows only set password, sets it once, and a short or second password is refused", async () => {
   const router = await start();
   try {
-    for (const path of ["/console/", "/console/credentials.html", "/console/config.html"]) {
+    for (const path of ["/console/", "/console/credentials.html", "/console/settings.html"]) {
       const res = await router.raw(path);
       assert.equal(res.status, 200);
       assert.match(await res.text(), /data-mode="set"/);
@@ -89,9 +89,9 @@ test("login sets a long-lived cookie, a wrong password answers 401, and deleting
 
     const signedOut = await (await router.raw("/console/")).text();
     assert.match(signedOut, /data-mode="login"/);
-    assert.ok(signedOut.includes("/var/lib/swf/egress/console-password"), "the forgotten-password path is on the page");
+    assert.ok(signedOut.includes("console-password"), "the reset instructions name the password file");
     const page = await (await router.raw("/console/", { headers: { cookie } })).text();
-    assert.match(page, /mountChrome\("overview"/);
+    assert.match(page, /mountChrome\("access"/);
 
     await writeFile(join(router.dir, "console-password"), "scrypt$00$00");
     assert.equal((await router.raw("/console/snapshot.js", { headers: { cookie } })).status, 401, "a cookie from an earlier file stops working at once");
@@ -136,7 +136,7 @@ test("console URLs never answer 407, are not counted as requests, and serve only
     const cookie = await router.signIn();
     const counted = async () => (await (await router.raw("/metrics", { headers: { authorization: `Bearer ${METRICS_KEY}` } })).text()).match(/^egress_requests_total\{.*$/gm) ?? [];
     const before = await counted();
-    for (const path of ["/console", "/console/", "/console/console.css", "/console/console.js", "/console/overview.html", "/console/nothing"]) await router.raw(path, { headers: { cookie } });
+    for (const path of ["/console", "/console/", "/console/console.css", "/console/console.js", "/console/access.html", "/console/nothing"]) await router.raw(path, { headers: { cookie } });
     await router.raw("/console/", {});
     assert.deepEqual(await counted(), before);
     assert.equal(await status(router.base, "/console/", {}), 200);
@@ -144,7 +144,7 @@ test("console URLs never answer 407, are not counted as requests, and serve only
 
     const css = await router.raw("/console/console.css");
     assert.equal(css.headers.get("content-type"), "text/css; charset=utf-8");
-    const page = await router.raw("/console/usage.html", { headers: { cookie } });
+    const page = await router.raw("/console/access.html", { headers: { cookie } });
     assert.equal(page.headers.get("content-type"), "text/html; charset=utf-8");
     for (const res of [css, page]) {
       assert.equal(res.headers.get("x-content-type-options"), "nosniff");
@@ -157,7 +157,7 @@ test("console URLs never answer 407, are not counted as requests, and serve only
       assert.equal(await status(router.base, path, { cookie }), 404, path);
     }
     assert.equal((await router.raw("/console/api", { headers: { cookie } })).status, 404, "api is POST only");
-    assert.equal((await router.raw("/console/overview.html", { method: "PUT", headers: { cookie } })).status, 405);
+    assert.equal((await router.raw("/console/access.html", { method: "PUT", headers: { cookie } })).status, 405);
     const snap = await router.raw("/console/snapshot.js", { headers: { cookie } });
     assert.equal(snap.headers.get("cache-control"), "no-store");
     assert.equal(snap.headers.get("cross-origin-resource-policy"), "same-origin");
@@ -189,15 +189,19 @@ test("the snapshot holds no secret, key, token or password value, and carries st
   }
 });
 
-test("the snapshot says how each upstream's replies charge, and carries nothing for the others", async () => {
+test("the snapshot describes what each permission allows, in declared order", async () => {
   const router = await start();
   try {
     const view = await router.snapshot(await router.signIn());
-    const charge = Object.fromEntries(view.upstreams.map((u) => [u.id, u.charge]));
-    assert.equal(charge.openrouter, "cost");
-    assert.equal(charge["opencode-go"], "allowance");
-    assert.equal(charge.anthropic, undefined);
-    assert.equal(charge["google-gmail"], undefined);
+    const of = (id) => view.upstreams.find((u) => u.id === id).permissions;
+    assert.deepEqual(Object.keys(of("google-gmail")), ["read", "label", "drafts", "send"]);
+    assert.deepEqual(of("google-gmail").send, ["POST gmail/v1/users/me/messages/send"]);
+    assert.deepEqual(of("google-drive").share, [
+      "GET drive/v3/files/{id}/permissions",
+      "POST drive/v3/files/{id}/permissions?sendNotificationEmail=false",
+      "DELETE drive/v3/files/{id}/permissions/{id}",
+    ]);
+    assert.deepEqual(of("openrouter").use, ["ANY api/v1/…"]);
   } finally {
     await router.server.close();
   }
@@ -212,7 +216,7 @@ test("headroom a reply reported survives a save and a restart into the snapshot 
   };
   try {
     const first = await openUsage(file, { warn: () => {} });
-    const upstream = await serve(first, async () => new Response("{}", { status: 429, headers: { "x-codex-primary-used-percent": "42.5", "x-codex-secondary-used-percent": "10" } }));
+    const upstream = await serve(first, async () => new Response("{}", { status: 429, headers: { "x-codex-primary-used-percent": "42.5", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": "1798525728", "x-codex-secondary-used-percent": "10", "x-codex-secondary-window-minutes": "10080", "x-codex-secondary-reset-at": "1798525728" } }));
     try {
       await fetch(`http://127.0.0.1:${upstream.port}/openai-codex/codex/responses`, { method: "POST", headers: { authorization: `Bearer ${EGRESSOR_KEYS.main}` }, body: "{}" });
     } finally {
@@ -228,7 +232,7 @@ test("headroom a reply reported survives a save and a restart into the snapshot 
       const page = await (await fetch(`${base}/console/snapshot.js`, { headers: { cookie } })).text();
       const view = JSON.parse(page.replace(/^window\.SNAPSHOT=/, "").replace(/;\s*$/, ""));
       const { seen } = view.credentials.find((c) => c.name === "codex");
-      assert.deepEqual(seen.windows, { "5h": 42.5, "7d": 10 });
+      assert.deepEqual(seen.windows, { "5h": { used: 42.5, seconds: 18_000, resetsAt: "2026-12-29T06:28:48.000Z" }, "7d": { used: 10, seconds: 604_800, resetsAt: "2026-12-29T06:28:48.000Z" } });
       assert.equal(seen.status, 429);
       assert.ok(!Number.isNaN(Date.parse(seen.at)));
       const metrics = await (await fetch(`${base}/metrics`, { headers: { authorization: `Bearer ${METRICS_KEY}` } })).text();
@@ -243,12 +247,12 @@ test("headroom a reply reported survives a save and a restart into the snapshot 
 
 test("deleting a credential clears its headroom from the snapshot and /metrics", async () => {
   const usage = createUsage();
-  usage.reply("codex", 200, { "x-codex-primary-used-percent": "42.5" }, { headers: { "5h": "x-codex-primary-used-percent" } });
+  usage.reply("codex", 200, { "5h": { used: 42.5, seconds: 18_000 } });
   const router = await start({ usage });
   try {
     const cookie = await router.signIn();
     const metrics = async () => (await fetch(`${router.base}/metrics`, { headers: { authorization: `Bearer ${METRICS_KEY}` } })).text();
-    assert.deepEqual((await router.snapshot(cookie)).credentials.find((c) => c.name === "codex").seen.windows, { "5h": 42.5 });
+    assert.deepEqual((await router.snapshot(cookie)).credentials.find((c) => c.name === "codex").seen.windows, { "5h": { used: 42.5, seconds: 18_000 } });
     assert.match(await metrics(), /^egress_credential_headroom\{credential="codex",window="5h"\} 42.5$/m);
     assert.equal((await router.act(cookie, { op: "credential-delete", name: "codex" })).status, 200);
     assert.equal((await router.snapshot(cookie)).credentials.find((c) => c.name === "codex").seen, undefined);
@@ -263,39 +267,35 @@ test("a grants change saves, survives a restart, keeps the last 10 versions and 
   try {
     const cookie = await router.signIn();
     const original = (await router.snapshot(cookie)).grants;
-    const section = () => {
-      const grants = {};
-      for (const g of original) (grants[g.egressor] ??= {})[g.upstream] = { permissions: g.permissions, credential: g.credential };
-      return grants;
-    };
+    const section = () => structuredClone(original);
     const before = router.store.get().grants;
     const edited = structuredClone(before);
-    edited.steve["openai-codex"] = { permissions: ["use"], credential: "codex" };
+    edited.steve.openai = { credential: "codex", upstreams: { "openai-codex": ["use"] } };
     const saved = await router.act(cookie, { op: "grants", grants: edited, before: section() });
     assert.deepEqual([saved.status, saved.body], [200, { ok: true }]);
     assert.equal((await router.egress(EGRESSOR_KEYS.steve, "/routes").then((r) => r.json())).routes.some((r) => r.id === "openai-codex"), true);
     const reopened = await openState(router.file);
     assert.deepEqual(reopened.get().grants, edited, "the file holds the change");
 
-    const versions = (await router.snapshot(cookie)).versions;
+    const versions = (await router.snapshot(cookie)).versions.map((version) => version.file);
     assert.equal(versions.length, 1);
     assert.deepEqual(JSON.parse(await readFile(join(router.dir, "grants", versions[0]), "utf8")), before, "a version is the grants it replaced");
+    assert.deepEqual((await router.snapshot(cookie)).versions[0].grants, before, "the snapshot carries each version's grants");
 
     const stale = await router.act(cookie, { op: "grants", grants: before, before: section() });
     assert.deepEqual([stale.status, stale.body.error], [400, "changed since loaded; Refresh"]);
-    const invalid = await router.act(cookie, { op: "grants", grants: { ...edited, steve: { openrouter: { permissions: ["nope"], credential: "openrouter-steve" } } }, before: edited });
+    const invalid = await router.act(cookie, { op: "grants", grants: { ...edited, steve: { openrouter: { credential: "openrouter-steve", upstreams: { openrouter: ["nope"] } } } }, before: edited });
     assert.match(invalid.body.error, /unknown permission "nope"/);
     assert.equal((await router.snapshot(cookie)).versions.length, 1, "a refused change writes no version");
 
     let current = edited;
     for (let i = 0; i < 11; i++) {
       const next = structuredClone(current);
-      next.steve.openrouter.permissions = ["use"];
-      next.pi.openrouter = { permissions: ["use"], credential: i % 2 ? "openrouter-pi" : "openrouter-main" };
+      next.pi.openrouter = { credential: i % 2 ? "openrouter-pi" : "openrouter-main", upstreams: { openrouter: ["use"] } };
       assert.equal((await router.act(cookie, { op: "grants", grants: next, before: current })).status, 200);
       current = next;
     }
-    const kept = (await router.snapshot(cookie)).versions;
+    const kept = (await router.snapshot(cookie)).versions.map((version) => version.file);
     assert.equal(kept.length, 10);
     assert.deepEqual([...kept].sort().reverse(), kept, "newest first");
 
@@ -321,7 +321,7 @@ test("an egressor is created with a key shown once, works, and stops working whe
     const { key } = made.body;
     assert.match(key, /^[A-Za-z0-9_-]{43}$/);
     assert.deepEqual((await (await router.egress(key, "/routes")).json()).routes, []);
-    assert.equal((await router.act(cookie, { op: "grants", grants: { ...router.store.get().grants, scratch: { openrouter: { permissions: ["use"], credential: "openrouter-pi" } } }, before: router.store.get().grants })).status, 200);
+    assert.equal((await router.act(cookie, { op: "grants", grants: { ...router.store.get().grants, scratch: { openrouter: { credential: "openrouter-pi", upstreams: { openrouter: ["use"] } } } }, before: router.store.get().grants })).status, 200);
     assert.equal((await router.egress(key, "/openrouter/api/v1/models")).status, 200);
     assert.equal((await openState(router.file)).get().egressors.scratch.key, key, "saved in the state file");
 
@@ -336,16 +336,36 @@ test("an egressor is created with a key shown once, works, and stops working whe
   }
 });
 
+test("rotating an egressor's key shows the new key once, stops the old one at once and keeps its grants", async () => {
+  const router = await start();
+  try {
+    const cookie = await router.signIn();
+    const grants = structuredClone(router.store.get().grants.pi);
+    const rotated = await router.act(cookie, { op: "egressor-rotate-key", id: "pi" });
+    assert.equal(rotated.status, 200);
+    const { key } = rotated.body;
+    assert.match(key, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(await status(router.base, "/routes", { authorization: `Bearer ${EGRESSOR_KEYS.pi}` }), 407, "the old key stops working");
+    assert.equal((await router.egress(key, "/openrouter/api/v1/models")).status, 200);
+    assert.deepEqual(router.store.get().grants.pi, grants);
+    assert.equal((await openState(router.file)).get().egressors.pi.key, key, "saved in the state file");
+    assert.equal(JSON.stringify(await router.snapshot(cookie)).includes(key), false, "the snapshot never carries it");
+    assert.match((await router.act(cookie, { op: "egressor-rotate-key", id: "nobody" })).body.error, /does not exist/);
+  } finally {
+    await router.server.close();
+  }
+});
+
 test("deleting an egressor keeps a grant version, and restoring a version that names it succeeds without its grants", async () => {
   const router = await start();
   try {
     const cookie = await router.signIn();
     const grants = router.store.get().grants;
     const edited = structuredClone(grants);
-    edited.steve["openai-codex"] = { permissions: ["use"], credential: "codex" };
+    edited.steve.openai = { credential: "codex", upstreams: { "openai-codex": ["use"] } };
     assert.equal((await router.act(cookie, { op: "grants", grants: edited, before: grants })).status, 200);
     assert.equal((await router.act(cookie, { op: "egressor-delete", id: "pi" })).status, 200);
-    const versions = (await router.snapshot(cookie)).versions;
+    const versions = (await router.snapshot(cookie)).versions.map((version) => version.file);
     assert.equal(versions.length, 2, "the delete kept a version");
     assert.ok(JSON.parse(await readFile(join(router.dir, "grants", versions[0]), "utf8")).pi, "it holds the deleted egressor's grants");
 
@@ -579,7 +599,7 @@ test("a fresh router with no metrics token answers 407 on /metrics, including to
 });
 
 test("the snapshot reports only whether a Google OAuth client is configured", async () => {
-  const router = await start({ edit: (state) => { delete state.googleClient; delete state.credentials["google-laneway"]; } });
+  const router = await start({ edit: (state) => { delete state.googleClient; delete state.credentials["google-work"]; } });
   try {
     const cookie = await router.signIn();
     const missing = await router.snapshot(cookie);
@@ -620,7 +640,7 @@ test("google-client-set refuses a new client id while a Google login exists", as
 test("a fresh router can set the Google client then start Google login; without it login-start refuses", async () => {
   const router = await start({
     edit: (state) => { delete state.googleClient; state.credentials = {}; },
-    options: { publicOrigin: "https://egress.tinyplanet.ca" },
+    options: { publicOrigin: "https://egress.example.com" },
   });
   try {
     const cookie = await router.signIn();

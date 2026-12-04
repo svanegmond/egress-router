@@ -1,4 +1,5 @@
 import { ID, at, rule } from "./kit.mjs";
+import { DAY, HOUR, numberOf, numeric, timeOf, tokenSeconds, windowsOf } from "./windows.mjs";
 
 /**
  * The upstream table: one entry per upstream the router can reach.
@@ -10,12 +11,8 @@ import { ID, at, rule } from "./kit.mjs";
  * - `headers(value)` turns a credential's value (`{ token, accountId? }`) into the headers sent upstream.
  * - `normalize(rest)`, when present, rewrites an allowed path before it is sent.
  * - `inference`, when present, matches the rest of a path whose POST replies carry usage the router counts (model lists,
- *   usage endpoints and `count_tokens` do not match). `headroom`, when present, is `{ headers, scale? }`: `headers` maps each
- *   subscription window to the lower-case response header that reports it, read on every reply whatever its status, and
- *   `scale` (default 1) is what the header's number is multiplied by to give percent used, 0 to 100.
- * - `charge`, when present, says what the `cost` a usage row stores for this upstream is: `"cost"` (money spent) or
- *   `"allowance"` (a subscription allowance used). Rows always carry the field; only the console reads it through `charge`,
- *   and shows neither spend nor allowance for an upstream without one.
+ *   usage endpoints and `count_tokens` do not match). `headroom(headers)`, when present, reads the subscription windows a
+ *   reply's lower-case headers report (see `windows.mjs`), on every reply whatever its status.
  * - A key issuer needs an entry in `KEY_ISSUERS` (below), which declares its credential check; an upstream whose
  *   issuer has none cannot take a pasted key.
  * - `permissions` maps each named permission to its allowed method and path rules. A request is allowed when a
@@ -24,8 +21,6 @@ import { ID, at, rule } from "./kit.mjs";
 export const bearer = (value) => ({ authorization: `Bearer ${value.token}` });
 /** A Codex login's headers: the bearer token and, when known, its account. */
 export const accountHeaders = (value) => ({ ...bearer(value), ...(value.accountId && { "chatgpt-account-id": value.accountId }) });
-/** The subscription windows a check reply body reported, `{ window: percent used }`, keeping only non-negative finite numbers. */
-export const windowsOf = (found) => Object.fromEntries(Object.entries(found).filter(([, value]) => typeof value === "number" && Number.isFinite(value) && value >= 0));
 
 const USE = "use";
 const anything = (path) => [rule(null, path)];
@@ -45,7 +40,6 @@ const upstream = (id, spec) => Object.freeze({ id, prefix: `/${id}`, headers: be
 export const UPSTREAMS = Object.freeze([
   upstream("openrouter", {
     issuer: "openrouter",
-    charge: "cost",
     origin: "https://openrouter.ai",
     base: "/",
     inference: /^api\/v1\/(chat\/completions|responses|messages)(\?|$)/,
@@ -60,7 +54,16 @@ export const UPSTREAMS = Object.freeze([
     base: "/backend-api/",
     headers: accountHeaders,
     inference: /^codex\/responses(\?|$)/,
-    headroom: { headers: { "5h": "x-codex-primary-used-percent", "7d": "x-codex-secondary-used-percent" } },
+    // Every window is a slot reported as `x-codex-<slot>-used-percent`, `-window-minutes` and `-reset-at` (epoch seconds),
+    // seen on 2026-12-02 for the slots `primary` and `secondary`; a plan without a slot reports it with length 0. A free
+    // plan has one 30-day primary window; paid plans have more, so every slot the headers name is read.
+    headroom: (h) =>
+      windowsOf(Object.keys(h).flatMap((header) => /^x-codex-(.+)-window-minutes$/.exec(header)?.slice(1) ?? []).map((slot) => ({
+        used: numberOf(h[`x-codex-${slot}-used-percent`]),
+        seconds: numberOf(h[`x-codex-${slot}-window-minutes`]) * 60,
+        resetsAt: numberOf(h[`x-codex-${slot}-reset-at`]) * 1000,
+        slot,
+      }))),
     permissions: { [USE]: anything(/^codex\/(responses|models)(\?.*)?$/) },
   }),
   upstream("anthropic", {
@@ -68,12 +71,23 @@ export const UPSTREAMS = Object.freeze([
     origin: "https://api.anthropic.com",
     base: "/",
     inference: /^v1\/messages(\?|$)/,
-    headroom: { scale: 100, headers: { "5h": "anthropic-ratelimit-unified-5h-utilization", "7d": "anthropic-ratelimit-unified-7d-utilization" } },
+    // Every window is reported as `anthropic-ratelimit-unified-<window>-utilization` (0 to 1) and `-reset` (epoch seconds),
+    // seen on 2026-12-02 for the windows `5h` and `7d`; every window header is read, a window token naming its length,
+    // optionally followed by `_<scope>`.
+    headroom: (h) =>
+      windowsOf(Object.keys(h).flatMap((header) => /^anthropic-ratelimit-unified-(.+)-utilization$/.exec(header)?.slice(1) ?? []).map((token) => {
+        const [length, scope] = token.split(/_(.+)/);
+        return {
+          used: numberOf(h[`anthropic-ratelimit-unified-${token}-utilization`]) * 100,
+          seconds: tokenSeconds(length),
+          resetsAt: numberOf(h[`anthropic-ratelimit-unified-${token}-reset`]) * 1000,
+          ...(scope && { name: `${length} ${scope}` }),
+        };
+      })),
     permissions: { [USE]: anything(/^v1\/(messages|messages\/count_tokens|models)(\?.*)?$/) },
   }),
   upstream("opencode-go", {
     issuer: "opencode",
-    charge: "allowance",
     origin: "https://opencode.ai",
     base: "/",
     inference: /^zen\/go\/v1\/(chat\/completions|responses)(\?|$)/,
@@ -177,12 +191,35 @@ export const UPSTREAMS = Object.freeze([
  * `{ url, method?, headers, body? }`. The value goes in a header or the body, never in the URL. An OAuth issuer's
  * check is declared with its refresh in `OAUTH_ISSUERS` (oauth.mjs).
  */
+/** OpenRouter's budget periods, named like the other providers' windows; a calendar month is taken as 30 days. */
+const BUDGET_PERIODS = { daily: { seconds: DAY }, weekly: { seconds: 7 * DAY }, monthly: { seconds: 30 * DAY, name: "month" } };
+
 export const KEY_ISSUERS = Object.freeze({
-  openrouter: Object.freeze({ check: (value) => ({ url: "https://openrouter.ai/api/v1/key", headers: bearer(value) }) }),
+  // The key endpoint lists the key's budgets: `data.budgets[]` of `{ scope, limit_usd, spend_usd, reset_interval, resets_at }`,
+  // seen on 2026-12-02 as one `key_limit` budget resetting `monthly` with an ISO `resets_at`. Each budget with a period is a
+  // window of dollars spent; a budget without one has no period to measure against and is not a window.
+  openrouter: Object.freeze({
+    check: (value) => ({ url: "https://openrouter.ai/api/v1/key", headers: bearer(value) }),
+    windows: (body) =>
+      windowsOf((Array.isArray(body?.data?.budgets) ? body.data.budgets : []).map((budget) => ({
+        used: (numeric(budget?.spend_usd) / numeric(budget?.limit_usd)) * 100,
+        seconds: BUDGET_PERIODS[budget?.reset_interval]?.seconds ?? Number.NaN,
+        resetsAt: timeOf(budget?.resets_at),
+        name: BUDGET_PERIODS[budget?.reset_interval]?.name,
+        slot: typeof budget?.scope === "string" ? budget.scope : undefined,
+      }))),
+  }),
   // The Go usage endpoint refuses a request without a valid key and reports the plan's three allowance windows.
   opencode: Object.freeze({
     check: (value) => ({ url: "https://opencode.ai/inference/go/v1/usage", headers: bearer(value) }),
-    windows: (body) => windowsOf({ "5h": body?.usage?.rolling?.percent, "7d": body?.usage?.weekly?.percent, month: body?.usage?.monthly?.percent }),
+    // Rolling is a 5-hour window, weekly resets at the week's start, monthly on the plan's monthly anniversary; each says
+    // when it resets as an ISO time. Monthly's length varies with the month and is taken as 30 days.
+    windows: (body) =>
+      windowsOf([
+        { used: numeric(body?.usage?.rolling?.percent), seconds: 5 * HOUR, resetsAt: timeOf(body?.usage?.rolling?.resetsAt) },
+        { used: numeric(body?.usage?.weekly?.percent), seconds: 7 * DAY, resetsAt: timeOf(body?.usage?.weekly?.resetsAt) },
+        { used: numeric(body?.usage?.monthly?.percent), seconds: 30 * DAY, resetsAt: timeOf(body?.usage?.monthly?.resetsAt), name: "month" },
+      ]),
   }),
 });
 

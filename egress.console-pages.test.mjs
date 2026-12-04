@@ -7,15 +7,16 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { listen } from "./server.mjs";
-import { UPSTREAMS } from "./upstreams.mjs";
 import { createUsage } from "./usage.mjs";
-import { EGRESSOR_KEYS, fixtureStore, login } from "./test/support/egress-state.mjs";
+import { EGRESSOR_KEYS, fixtureStore } from "./test/support/egress-state.mjs";
 
 const CHROME = [process.env.CHROME, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"].find((path) => path && existsSync(path));
 
+const NOW = new Date(2026, 10, 21, 12);
 const USAGE_ROWS = [
-  { day: "2026-11-20", egressor: "pi", upstream: "openrouter", model: "vendor/model-a", requests: 3, input: 1000, cached: 500, output: 100, cost: 0.5 },
-  { day: "2026-11-21", egressor: "main", upstream: "opencode-go", model: "vendor/model-b", requests: 2, input: 400, cached: 0, output: 50, cost: 0.7 },
+  { day: "2026-11-21", egressor: "pi", upstream: "openrouter", input: 1000, cached: 500, credit: 0.5, byok: 0.25, allowance: 0 },
+  { day: "2026-11-18", egressor: "main", upstream: "openrouter", input: 1000, cached: 0, credit: 2, byok: 0, allowance: 0 },
+  { day: "2026-11-21", egressor: "main", upstream: "opencode-go", input: 0, cached: 0, credit: 0, byok: 0, allowance: 0.7 },
 ];
 
 /** A headless Chrome driven over its DevTools socket. */
@@ -80,9 +81,9 @@ async function launchChrome() {
   };
 }
 
-const SEEN = [{ credential: "codex", status: 200, at: "2026-11-21T12:00:00.000Z", windowsAt: "2026-11-21T12:00:00.000Z", windows: { "5h": 42, "7d": 10 } }];
+const SEEN = [{ credential: "codex", status: 200, at: "2026-11-21T12:00:00.000Z", windowsAt: "2026-11-21T12:00:00.000Z", windows: { "5h": { used: 42, seconds: 18_000 }, "7d": { used: 10, seconds: 604_800, resetsAt: new Date(Date.now() + 86_400_000).toISOString() } } }];
 
-const COLUMN_EGRESSORS = [...Object.keys(EGRESSOR_KEYS), "atlas", "beacon", "courier", "dispatch", "ember", "forge", "harbor"];
+const ROW_EGRESSORS = [...Object.keys(EGRESSOR_KEYS), "atlas", "beacon", "courier", "dispatch", "ember"];
 
 /** Opens `url` (with `cookie` when given), evaluates `probe` on the loaded page, presses every control, and returns what went wrong. Every POST to the console API is answered with an error, so no press changes the router. */
 async function visit(browser, base, url, cookie, probe = "null", width = 1600) {
@@ -154,18 +155,18 @@ test("every console page renders from the live snapshot and every control works 
   assert.ok(CHROME, "no Chrome found, and CI must run this test (install chromium)");
   const { store } = await fixtureStore((state) => {
     delete state.credentials["opencode-pi"];
+    for (const id of ROW_EGRESSORS.slice(Object.keys(EGRESSOR_KEYS).length)) state.egressors[id] = { key: `key${id}egressor01` };
   });
   const server = await listen(store, {
-    usage: createUsage({ rows: USAGE_ROWS, credentials: SEEN }),
+    usage: createUsage({ rows: USAGE_ROWS, credentials: SEEN, now: () => NOW }),
     port: 0,
     host: "127.0.0.1",
     log: () => {},
     fetch: async (url) => new Response("{}", { status: String(url).includes("/oauth/token") ? 400 : 200 }),
   });
   const base = `http://127.0.0.1:${server.port}`;
-  let browser = await launchChrome();
+  const browser = await launchChrome();
   try {
-    await fetch(`${base}/openrouter/api/v1/models`, { headers: { authorization: `Bearer ${EGRESSOR_KEYS.pi}` } });
     const unsigned = await visit(browser, base, `${base}/console/`);
     assert.deepEqual(unsigned.problems, [], "set-password page");
     assert.ok(unsigned.pressed >= 1);
@@ -176,156 +177,95 @@ test("every console page renders from the live snapshot and every control works 
     assert.deepEqual(signedOut.problems, [], "sign-in page");
 
     const pages = (await readdir(new URL("./console/", import.meta.url))).filter((name) => name.endsWith(".html") && name !== "login.html");
-    assert.deepEqual(pages.sort(), ["config.html", "credentials.html", "egressors.html", "overview.html", "upstreams.html", "usage.html"]);
+    assert.deepEqual(pages.sort(), ["access.html", "credentials.html", "settings.html"]);
     for (const page of pages) {
-      const { problems, rendered } = await visit(browser, base, `${base}/console/${page}`, cookie);
+      const { problems, rendered, pressed } = await visit(browser, base, `${base}/console/${page}`, cookie);
       assert.deepEqual(problems, [], page);
       assert.ok(rendered > 100, `${page} rendered`);
+      assert.ok(pressed > 0, `${page} has controls`);
     }
 
-    const credentials = await visit(browser, base, `${base}/console/credentials.html`, cookie, `(async () => {
-      document.querySelector("[data-delete]").click();
-      await new Promise((r) => setTimeout(r, 30));
-      const modal = document.querySelector("#modal");
-      return { title: modal.querySelector("h2").innerHTML, lines: [...modal.querySelectorAll("p")].map((p) => p.innerText).filter(Boolean) };
-    })()`);
-    assert.match(credentials.probed.title, /^Delete [\w-]+\?$/, "plain heading, no nested element");
-    const [sentence, ...grants] = credentials.probed.lines;
-    assert.match(sentence, /^Grants that use it stop working until a credential named [\w-]+ is added again\.$/);
-    assert.ok(grants.length > 0 && grants.every((line) => /^[\w-]+: [\w-]+(, [\w-]+)*$/.test(line)), `one line per upstream: ${grants}`);
-
-    const creating = await visit(browser, base, `${base}/console/credentials.html`, cookie, `(async () => {
-      document.querySelector("[data-new-cred]").click();
-      const modal = document.querySelector("#modal");
+    const access = await visit(browser, base, `${base}/console/`, cookie, `(async () => {
+      const text = (el) => el?.innerText.replace(/\\s+/g, " ").trim();
+      const figure = (name) => text(document.querySelector(\`[data-figure="\${name}"]\`));
+      const select = (e, i) => document.querySelector(\`select.cred[data-e="\${e}"][data-i="\${i}"]\`);
+      const perm = (e, u, p) => document.querySelector(\`.perm[data-e="\${e}"][data-u="\${u}"][data-p="\${p}"]\`);
+      const pick = (button) => button.click();
       const shown = {};
-      for (const issuer of ["openrouter", "anthropic", "openai", "google"]) {
+      for (const key of ["1d", "7d"]) {
+        pick(document.querySelector(\`[data-window="\${key}"]\`));
+        shown[key] = { credit: figure("credit"), byok: figure("byok") ?? null, cache: figure("cache"), main: text(document.querySelector('[data-spend="main"]')) };
+      }
+      const rows = [...document.querySelectorAll(".grid tbody tr")].map((tr) => tr.dataset.egressor);
+      const mark = (e, i) => document.querySelector(\`tr[data-egressor="\${e}"] .mark[data-open="\${i}"]\`);
+      const closed = { columns: document.querySelectorAll(".grid thead tr:first-child th").length, simple: text(mark("pi", "openrouter")), partial: text(mark("work", "google")), none: mark("steve", "google").classList.contains("none"), missing: mark("pi", "opencode").dataset.tone };
+      pick(mark("work", "google"));
+      const openedOne = document.querySelector('[data-toggle="google"]').getAttribute("aria-expanded");
+      for (const id of ["openrouter", "openai", "anthropic", "opencode"]) pick(document.querySelector(\`[data-toggle="\${id}"]\`));
+      const tones = { missing: select("pi", "opencode").dataset.tone, ok: select("main", "openai").dataset.tone, none: select("steve", "google").value };
+      const fits = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const wrap = document.querySelector(".grid-wrap");
+      const gridOverflow = wrap.scrollWidth - wrap.clientWidth;
+      pick(perm("work", "google-gmail", "send"));
+      const steve = select("steve", "anthropic");
+      steve.value = "claude";
+      steve.dispatchEvent(new Event("change"));
+      const staged = text(document.querySelector(".staged"));
+      pick(document.querySelector("[data-review]"));
+      const review = text(document.querySelector("#drawer .body"));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      pick(document.querySelector("[data-discard]"));
+      return { shown, closed, openedOne, rows, tones, fits, gridOverflow, staged, review, after: document.querySelector(".staged") === null, grantedSend: perm("work", "google-gmail", "send").getAttribute("aria-pressed") };
+    })()`, 1440);
+    assert.deepEqual(access.problems, [], "access probe");
+    const a = access.probed;
+    assert.deepEqual(a.shown["1d"], { credit: "$0.50", byok: "+ $0.25 on your own keys (BYOK)", cache: "50%", main: "—" }, "a day: credit only, BYOK aside, no allowance in spend");
+    assert.deepEqual(a.shown["7d"], { credit: "$2.50", byok: "+ $0.25 on your own keys (BYOK)", cache: "25%", main: "$2.00" });
+    assert.deepEqual(a.rows, ROW_EGRESSORS, "one row per egressor");
+    assert.deepEqual(a.closed, { columns: 8, simple: "✓", partial: "12/13", none: true, missing: "danger" }, "closed issuers are one column of marks each");
+    assert.equal(a.openedOne, "true", "a mark opens its issuer");
+    assert.deepEqual([a.tones.missing, a.tones.ok, a.tones.none], ["danger", "ok", ""]);
+    assert.equal(a.fits, 0, "the page does not scroll sideways at 1440");
+    assert.equal(a.gridOverflow, 0, "the grid fits at 1440");
+    assert.match(a.staged, /^2 staged changes/);
+    assert.match(a.review, /work change google · google-work \+ google-gmail: send POST gmail\/v1\/users\/me\/messages\/send/);
+    assert.match(a.review, /steve grant anthropic · claude \+ anthropic: use ANY v1\//);
+    assert.equal(a.after, true, "discard clears the staged changes");
+    assert.equal(a.grantedSend, "false");
+
+    const credentials = await visit(browser, base, `${base}/console/credentials.html`, cookie, `(async () => {
+      const text = (el) => el?.innerText.replace(/\\s+/g, " ").trim();
+      const quota = [...document.querySelectorAll('[data-quota="codex"] .gauge')].map((g) => ({ label: text(g), title: g.title, left: g.querySelector(".track i").style.width }));
+      const ticks = document.querySelectorAll('[data-quota="codex"] .tick').length;
+      const missing = text(document.querySelector("#c-opencode-pi"));
+      const missingActions = [...document.querySelectorAll("#c-opencode-pi .acts button")].map((b) => b.getAttribute("aria-label"));
+      const client = text(document.querySelector("[data-google-client]").closest("header"));
+      document.querySelector('[data-delete="claude"]').click();
+      const del = text(document.querySelector("#modal"));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      document.querySelector('[data-new-for="openrouter"]').click();
+      const modal = document.querySelector("#modal");
+      const forms = {};
+      for (const issuer of ["openrouter", "anthropic", "google"]) {
         const select = modal.querySelector("[data-issuer]");
         select.value = issuer;
         select.dispatchEvent(new Event("change"));
-        shown[issuer] = { button: modal.querySelector("[data-save]").textContent, key: Boolean(modal.querySelector("[data-key]")), client: Boolean(modal.querySelector("[data-client-id]")) };
+        forms[issuer] = { button: modal.querySelector("[data-save]").textContent, key: Boolean(modal.querySelector("[data-key]")) };
       }
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-      document.querySelector("[data-add][data-issuer=google]")?.click();
-      const again = document.querySelector("#modal").querySelector("h2").innerText;
-      return { shown, again, relogin: [...document.querySelectorAll("button")].some((b) => b.textContent === "Log in again") };
+      return { quota, ticks, missing, missingActions, client, del, forms, relogin: document.querySelector('[data-add="google-work"]').getAttribute("aria-label") };
     })()`);
-    assert.deepEqual(creating.probed.shown, {
-      openrouter: { button: "Save", key: true, client: false },
-      anthropic: { button: "Start login", key: false, client: false },
-      openai: { button: "Start login", key: false, client: false },
-      google: { button: "Start login", key: false, client: false },
-    }, "one create flow: a key or a login");
-    assert.equal(creating.probed.relogin, true, "an OAuth credential offers Log in again");
-    assert.match(creating.probed.again, /^Log in google-laneway again$/);
-
-    const googleClient = await visit(browser, base, `${base}/console/credentials.html`, cookie, `(() => {
-      const row = document.querySelector("[data-google-client]");
-      return { line: row?.closest("section")?.innerText.replace(/\\s+/g, " ").trim(), button: row?.textContent };
-    })()`);
-    assert.match(googleClient.probed.line, /Google OAuth client: configured/);
-    assert.equal(googleClient.probed.button, "Change client");
-
-    const present = await visit(browser, base, `${base}/console/credentials.html`, cookie, `[...document.querySelectorAll(".chip")].map((c) => c.innerText.trim())`);
-    assert.equal(present.probed.includes("present"), false, "a present credential shows no chip");
-    assert.ok(present.probed.includes("missing"), "a missing one does");
-
-    const usagePage = await visit(browser, base, `${base}/console/usage.html`, cookie, `document.body.innerText`);
-    assert.match(usagePage.probed, /Subscriptions/);
-    assert.match(usagePage.probed, /codex\s+5h 42% · 7d 10% used/);
-    assert.match(usagePage.probed, /opencode-go\s+0\.7 allowance spent/);
-    assert.equal(usagePage.probed.includes("$1.20"), false, "allowance is not summed into spend");
-    assert.match(usagePage.probed, /\$0\.50/);
-    assert.equal(usagePage.probed.includes("$0.70"), false, "an allowance row shows no dollars");
-    assert.match(usagePage.probed, /model\s+upstream\s+requests\s+input\s+cached\s+cache hit\s+output\s+spend/i, "the by-model column is Spend");
-    assert.equal(/cost \/ allowance/i.test(usagePage.probed), false);
-
-    await store.update((current) => {
-      const state = structuredClone(current);
-      state.credentials["google-pi"] = login("google");
-      state.grants.pi["google-gmail"] = { permissions: ["read"], credential: "google-pi" };
-      state.grants.pi["google-drive"] = { permissions: ["read"], credential: "google-laneway" };
-      state.grants.pi["google-docs"] = { permissions: ["read"], credential: "google-laneway" };
-      state.credentials.claude = login("anthropic", { expires: 0 });
-      for (const id of COLUMN_EGRESSORS.slice(Object.keys(EGRESSOR_KEYS).length)) state.egressors[id] = { key: `key${id}egressor01` };
-      return state;
-    });
-    await browser.close();
-    browser = await launchChrome();
-    await fetch(`${base}/anthropic/v1/models`, { headers: { authorization: `Bearer ${EGRESSOR_KEYS.main}` } });
-    const overview = await visit(browser, base, `${base}/console/overview.html`, cookie, `(async () => {
-      const text = (el) => el.innerText.replace(/\\s+/g, " ").trim();
-      const cell = (egressor, upstream) => document.querySelector(\`.cell[data-e="\${egressor}"][data-u="\${upstream}"]\`);
-      const rows = () => [...document.querySelectorAll(".matrix tbody th")].map(text);
-      const wrap = document.querySelector(".matrix-wrap");
-      const fits = (el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1;
-      const steve = cell("steve", "openrouter");
-      const steveH = steve.getBoundingClientRect().height;
-      const before = rows();
-      cell("steve", "anthropic").click();
-      const title = document.querySelector("#drawer h2").innerText;
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-      document.querySelector('[data-group="google"]').click();
-      const headers = [...document.querySelectorAll(".matrix thead th")].slice(1).map((th) => {
-        const tag = th.querySelector(".egressor-tag");
-        const node = [...tag.childNodes].find((n) => n.nodeType === Node.TEXT_NODE);
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        const name = range.getBoundingClientRect();
-        const box = th.getBoundingClientRect();
-        const clipped = name.width === 0 || name.left < box.left - 1 || name.right > box.right + 1 || name.top < box.top - 1 || name.bottom > box.bottom + 1;
-        return clipped ? node.textContent : null;
-      }).filter(Boolean);
-      return {
-        cols: [...document.querySelectorAll(".matrix thead th")].slice(1).map(text),
-        before,
-        after: rows(),
-        upstreams: [...document.querySelectorAll(".matrix .upstream-tag")].map(text),
-        steve: text(steve),
-        steveH,
-        plus: text(cell("steve", "anthropic")),
-        missing: text(cell("pi", "opencode-go")),
-        missingStatus: cell("pi", "opencode-go").dataset.status,
-        failingStatus: cell("main", "anthropic").dataset.status,
-        failingBg: getComputedStyle(cell("main", "anthropic")).backgroundColor,
-        missingBg: getComputedStyle(cell("pi", "opencode-go")).backgroundColor,
-        okBg: getComputedStyle(steve).backgroundColor,
-        gmail: text(cell("laneway", "google-gmail")),
-        gmailFits: fits(cell("laneway", "google-gmail")),
-        piGmail: text(cell("pi", "google-gmail")),
-        piGmailName: cell("pi", "google-gmail").querySelector(".exc").getBoundingClientRect().width,
-        piDrive: text(cell("pi", "google-drive")),
-        overflow: wrap.scrollWidth - wrap.clientWidth,
-        pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-        width: window.innerWidth,
-        headers,
-        title,
-      };
-    })()`, 1440);
-    assert.deepEqual(overview.problems, [], "overview grid");
-    const grid = overview.probed;
-    assert.deepEqual(grid.cols.map((label) => label.split(/\s+/).pop()), COLUMN_EGRESSORS);
-    assert.deepEqual(grid.upstreams, UPSTREAMS.map((upstream) => upstream.id));
-    assert.equal(grid.width, 1440);
-    assert.deepEqual(grid.headers, []);
-    assert.equal(grid.before.some((label) => label.includes("google-gmail")), false, "a multi-upstream issuer starts collapsed");
-    assert.equal(grid.after.some((label) => label.includes("google-gmail")), true, "opening the issuer shows its upstreams");
-    assert.equal(grid.steve, "U", "a usual credential is not repeated in the cell");
-    assert.ok(grid.steveH <= 30, `cell height ${grid.steveH}`);
-    assert.equal(grid.plus, "+");
-    assert.match(grid.title, /^steve → anthropic$/);
-    assert.equal(grid.missingStatus, "missing");
-    assert.equal(grid.missing, "U 503");
-    assert.equal(grid.failingStatus, "failing");
-    assert.notEqual(grid.failingBg, grid.okBg);
-    assert.notEqual(grid.missingBg, grid.okBg);
-    assert.notEqual(grid.missingBg, grid.failingBg);
-    assert.equal(grid.gmail, "R L D", "the usual credential for that issuer stays off the cell");
-    assert.equal(grid.gmailFits, true, "permission initials stay inside the cell");
-    assert.equal(grid.piGmail, "R google-pi", "a credential that is not the usual one is named");
-    assert.ok(grid.piGmailName >= 8, "the unusual credential name is on screen");
-    assert.equal(grid.piDrive, "R");
-    assert.equal(grid.overflow, 0);
-    assert.equal(grid.pageOverflow, 0);
+    assert.deepEqual(credentials.problems, [], "credentials probe");
+    const c = credentials.probed;
+    assert.deepEqual(c.quota.map(({ label, left }) => [label, left]), [["5h", "58%"], ["7d", "90%"]], "each window is its name and a bar of what is left");
+    assert.equal(c.quota[0].title, "5h: 58% left, reset unknown");
+    assert.match(c.quota[1].title, /^7d: 90% left, resets in \d+h \d+m \(.+\)$/, "the numbers and the reset are on hover");
+    assert.equal(c.ticks, 1, "only a window with a known reset has a time tick");
+    assert.match(c.missing, /^opencode-pi missing/, "a missing credential has no reply line, only its health");
+    assert.deepEqual(c.missingActions, ["Add key: opencode-pi"], "a missing key credential offers only adding its key");
+    assert.match(c.client, /OAuth client configured Change client/);
+    assert.match(c.del, /^Delete claude\? unlimiter on anthropic, main on anthropic, pi on anthropic answer 503 until a credential named claude is added again\./);
+    assert.deepEqual(c.forms, { openrouter: { button: "Save", key: true }, anthropic: { button: "Start login", key: false }, google: { button: "Start login", key: false } });
+    assert.equal(c.relogin, "Log in again: google-work");
   } finally {
     await browser.close();
     await server.close();

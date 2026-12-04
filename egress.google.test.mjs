@@ -6,12 +6,12 @@ import { listen } from "./server.mjs";
 import { createUsage } from "./usage.mjs";
 import { GOOGLE_CLIENT as CLIENT, EGRESSOR_KEYS, fixtureStore, login } from "./test/support/egress-state.mjs";
 
-const ACCESS = "ya29.live-google-access";
+const ACCESS = "ya29.test-google-access";
 
-/** A router whose laneway Google login is `laneway` (fields over a fresh login) and whose Google token endpoint is `upstream`. */
-async function harness({ laneway = { access: ACCESS }, edit = () => {}, upstream } = {}) {
+/** A router whose work Google login is `work` (fields over a fresh login) and whose Google token endpoint is `upstream`. */
+async function harness({ work = { access: ACCESS }, edit = () => {}, upstream } = {}) {
   const { store, file } = await fixtureStore((state) => {
-    state.credentials["google-laneway"] = login("google", { refresh: "g-refresh", ...laneway });
+    state.credentials["google-work"] = login("google", { refresh: "g-refresh", ...work });
     edit(state);
   });
   const seen = [];
@@ -75,12 +75,12 @@ const ALLOWED = {
   ],
 };
 
-test("each Google upstream lets laneway through its granted permissions' methods and paths and nothing else", async () => {
+test("each Google upstream lets work through its granted permissions' methods and paths and nothing else", async () => {
   const h = await harness();
   try {
     for (const [api, shapes] of Object.entries(ALLOWED)) {
       for (const [method, path] of shapes) {
-        const response = await h.call("laneway", method, `/google-${api}/${path}`);
+        const response = await h.call("work", method, `/google-${api}/${path}`);
         assert.equal(response.status, 200, `${api} ${method} ${path}`);
         const sent = h.seen.at(-1);
         assert.ok(sent.url.endsWith(`/${path}`), `${api} ${method} ${path} sent to ${sent.url}`);
@@ -92,10 +92,10 @@ test("each Google upstream lets laneway through its granted permissions' methods
   }
 });
 
-test("permanent delete, mail send, loud or ownership-changing shares and other accounts are denied for laneway", async () => {
+test("permanent delete, mail send, loud or ownership-changing shares and other accounts are denied for work", async () => {
   const h = await harness();
   const denied = async (api, method, path) => {
-    const response = await h.call("laneway", method, `/google-${api}/${path}`);
+    const response = await h.call("work", method, `/google-${api}/${path}`);
     assert.equal(response.status, 403, `${api} ${method} ${path} must be denied`);
   };
   await denied("drive", "DELETE", `drive/v3/files/${ID}`);
@@ -128,23 +128,23 @@ test("permanent delete, mail send, loud or ownership-changing shares and other a
   await denied("calendar", "DELETE", `calendar/v3/calendars/${ID}/events/${ID}`);
   await denied("calendar", "POST", `calendar/v3/calendars/${ID}/events/${ID}/move`);
   await denied("calendar", "POST", "calendar/v3/calendars");
-  assert.equal((await h.call("laneway", "GET", "/google-gmail/gmail/v1/users/me/messages/..%2Fx")).status, 400);
+  assert.equal((await h.call("work", "GET", "/google-gmail/gmail/v1/users/me/messages/..%2Fx")).status, 400);
   assert.equal(h.seen.length, 0, "nothing refused reached the upstream");
   await h.close();
 });
 
-test("laneway reaches Gmail, sends the stored Google token, and drops the egressor's own authorization", async () => {
+test("work reaches Gmail, sends the stored Google token, and drops the egressor's own authorization", async () => {
   const h = await harness({ upstream: () => assert.fail("no refresh while the token is fresh") });
   try {
-    const res = await h.call("laneway", "GET", "/google-gmail/gmail/v1/users/me/messages?q=is%3Aunread");
+    const res = await h.call("work", "GET", "/google-gmail/gmail/v1/users/me/messages?q=is%3Aunread");
     assert.equal(res.status, 200);
     assert.equal(h.seen[0].url, "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is%3Aunread");
     assert.equal(h.seen[0].headers.authorization, `Bearer ${ACCESS}`);
-    assert.equal(JSON.stringify(h.seen).includes(EGRESSOR_KEYS.laneway), false);
-    const draft = await h.call("laneway", "POST", "/google-gmail/gmail/v1/users/me/drafts");
+    assert.equal(JSON.stringify(h.seen).includes(EGRESSOR_KEYS.work), false);
+    const draft = await h.call("work", "POST", "/google-gmail/gmail/v1/users/me/drafts");
     assert.equal(draft.status, 200);
     assert.equal(h.seen[1].url, "https://gmail.googleapis.com/gmail/v1/users/me/drafts");
-    const send = await h.call("laneway", "POST", "/google-gmail/gmail/v1/users/me/messages/send");
+    const send = await h.call("work", "POST", "/google-gmail/gmail/v1/users/me/messages/send");
     assert.equal(send.status, 403);
     assert.equal(h.seen.length, 2);
   } finally {
@@ -152,12 +152,12 @@ test("laneway reaches Gmail, sends the stored Google token, and drops the egress
   }
 });
 
-test("only laneway holds Google; every other egressor and every denied call is refused before Google sees it", async () => {
+test("only work holds Google; every other egressor and every denied call is refused before Google sees it", async () => {
   const h = await harness({ upstream: () => assert.fail("no refresh") });
   try {
-    assert.equal((await h.call("laneway", "GET", `/google-drive/drive/v3/files/${ID}`)).status, 200);
+    assert.equal((await h.call("work", "GET", `/google-drive/drive/v3/files/${ID}`)).status, 200);
     assert.equal(h.seen.length, 1);
-    assert.equal((await h.call("laneway", "DELETE", `/google-drive/drive/v3/files/${ID}`)).status, 403);
+    assert.equal((await h.call("work", "DELETE", `/google-drive/drive/v3/files/${ID}`)).status, 403);
     for (const egressor of ["steve", "unlimiter", "main", "pi"]) {
       assert.equal((await h.call(egressor, "GET", "/google-gmail/gmail/v1/users/me/messages")).status, 403);
       assert.equal((await h.call(egressor, "POST", "/google-gmail/gmail/v1/users/me/messages/send")).status, 403);
@@ -174,7 +174,7 @@ test("only laneway holds Google; every other egressor and every denied call is r
 test("an expired access token is refreshed with the client secret, the refresh token is kept, and no secret reaches the egressor", async () => {
   let refreshes = 0;
   const h = await harness({
-    laneway: { access: "stale", expires: 0 },
+    work: { access: "stale", expires: 0 },
     upstream: async (_url, init) => {
       refreshes += 1;
       const body = new URLSearchParams(init.body);
@@ -186,14 +186,14 @@ test("an expired access token is refreshed with the client secret, the refresh t
     },
   });
   try {
-    const first = await h.call("laneway", "GET", "/google-sheets/v4/spreadsheets/" + ID);
+    const first = await h.call("work", "GET", "/google-sheets/v4/spreadsheets/" + ID);
     assert.equal(first.status, 200);
     assert.equal(h.seen[0].headers.authorization, "Bearer ya29.new");
-    await h.call("laneway", "GET", "/google-docs/v1/documents/" + ID);
+    await h.call("work", "GET", "/google-docs/v1/documents/" + ID);
     assert.equal(refreshes, 1);
     const stored = JSON.parse(await readFile(h.file, "utf8"));
-    assert.equal(stored.credentials["google-laneway"].refresh, "g-refresh");
-    assert.equal(stored.credentials["google-laneway"].access, "ya29.new");
+    assert.equal(stored.credentials["google-work"].refresh, "g-refresh");
+    assert.equal(stored.credentials["google-work"].access, "ya29.new");
     assert.equal(stored.googleClient.clientSecret, CLIENT.clientSecret);
     assert.equal(stored.credentials.claude.access, "anthropic-access-token", "other credentials are kept");
     assert.equal((await first.text()).includes(CLIENT.clientSecret), false);
@@ -204,13 +204,13 @@ test("an expired access token is refreshed with the client secret, the refresh t
 
 test("a revoked or missing Google login answers 503 with no fallback and no Google call", async () => {
   const cases = [
-    { laneway: { access: "a", expires: 0 }, upstream: async () => new Response("{}", { status: 400 }) },
-    { edit: (state) => { delete state.credentials["google-laneway"]; }, upstream: () => assert.fail("no login, no refresh") },
+    { work: { access: "a", expires: 0 }, upstream: async () => new Response("{}", { status: 400 }) },
+    { edit: (state) => { delete state.credentials["google-work"]; }, upstream: () => assert.fail("no login, no refresh") },
   ];
   for (const options of cases) {
     const h = await harness(options);
     try {
-      assert.equal((await h.call("laneway", "GET", "/google-gmail/gmail/v1/users/me/labels")).status, 503);
+      assert.equal((await h.call("work", "GET", "/google-gmail/gmail/v1/users/me/labels")).status, 503);
       assert.equal(h.seen.length, 0);
     } finally {
       await h.close();
@@ -223,11 +223,11 @@ test("each grant sends the Google login it names", async () => {
     upstream: () => assert.fail("no refresh"),
     edit: (state) => {
       state.credentials["google-other"] = login("google", { access: "other-token" });
-      state.grants.steve["google-docs"] = { permissions: ["read"], credential: "google-other" };
+      state.grants.steve.google = { credential: "google-other", upstreams: { "google-docs": ["read"] } };
     },
   });
   try {
-    assert.equal((await h.call("laneway", "GET", `/google-docs/v1/documents/${ID}`)).status, 200);
+    assert.equal((await h.call("work", "GET", `/google-docs/v1/documents/${ID}`)).status, 200);
     assert.equal((await h.call("steve", "GET", `/google-docs/v1/documents/${ID}`)).status, 200);
     assert.deepEqual(h.seen.map((call) => call.headers.authorization), [`Bearer ${ACCESS}`, "Bearer other-token"]);
   } finally {

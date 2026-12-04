@@ -28,7 +28,7 @@ const GOOGLE = Object.freeze({
   authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
   tokenUrl: "https://oauth2.googleapis.com/token",
 });
-const GOOGLE_ORIGIN_ERROR = "Google login is unavailable: set EGRESS_PUBLIC_ORIGIN to the router's public origin, for example https://egress.tinyplanet.ca";
+const GOOGLE_ORIGIN_ERROR = "Google login is unavailable: set EGRESS_PUBLIC_ORIGIN to the router's public origin, for example https://egress.example.com";
 
 /** A reason the operator can act on. Its message is fixed text, never a code, token, client secret or provider reply. */
 export class LoginError extends Error {

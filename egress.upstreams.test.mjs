@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
 import test from "node:test";
-import { Metrics } from "./metrics.mjs";
 import { listen } from "./server.mjs";
 import { routesFor, snapshot } from "./snapshot.mjs";
 import { createUsage } from "./usage.mjs";
@@ -13,11 +12,12 @@ const OPENCODE_KEY = "oc_test_opencode_go_key";
 const ID = "abc123_-X";
 const CREDENTIALS = { "google-x": login("google") };
 const OPENCODE_X = { "opencode-x": { kind: "key", issuer: "opencode", key: OPENCODE_KEY } };
-const google = (spec) =>
-  Object.fromEntries(Object.entries(spec).map(([api, permissions]) => [`google-${api}`, { permissions: permissions.split(","), credential: "google-x" }]));
+const google = (spec) => ({
+  google: { credential: "google-x", upstreams: Object.fromEntries(Object.entries(spec).map(([api, permissions]) => [`google-${api}`, permissions.split(",")])) },
+});
 const stateOf = (grants, credentials) => ({ metricsKey: METRICS_KEY, googleClient: { ...GOOGLE_CLIENT }, egressors: { x: { key: KEY_X } }, credentials, grants: { x: grants } });
 const load = (grants, credentials = CREDENTIALS) => validate(stateOf(grants, credentials));
-const view = (state) => snapshot(state, { metrics: new Metrics(), usage: createUsage(), oauth: { outcome: () => undefined } });
+const view = (state) => snapshot(state, { usage: createUsage(), oauth: { outcome: () => undefined } });
 
 /** A real router for egressor x with a stored Google login and a stubbed upstream; `status(method, path)` is the HTTP status x gets. */
 async function router(grants, credentials = CREDENTIALS) {
@@ -110,22 +110,25 @@ test("sharing is its own permission: without it Drive write cannot share, and sh
 
 test("grants that make no sense fail to load and name the field, the egressor, the upstream and the credential", () => {
   const fails = (grants, pattern, credentials = CREDENTIALS) => assert.throws(() => load(grants, credentials), pattern);
-  const gmailGrant = (over) => ({ "google-gmail": { permissions: ["read"], credential: "google-x", ...over } });
-  fails({ "google-keep": gmailGrant()["google-gmail"] }, /grants\.x\.google-keep: unknown upstream/);
-  fails(gmailGrant({ permissions: ["writ"] }), /grants\.x\.google-gmail\.permissions: unknown permission "writ"/);
-  fails(gmailGrant({ permissions: [] }), /grants\.x\.google-gmail\.permissions: needs at least one permission/);
-  fails(gmailGrant({ credential: "opencode-x" }), /grants\.x\.google-gmail: credential opencode-x is for opencode, google-gmail needs google/, { ...CREDENTIALS, ...OPENCODE_X });
+  const googleGrant = (upstreams, credential = "google-x") => ({ google: { credential, upstreams } });
+  fails({ keep: { credential: "google-x", upstreams: { "google-gmail": ["read"] } } }, /grants\.x\.keep: unknown issuer/);
+  fails(googleGrant({ "google-keep": ["read"] }), /grants\.x\.google\.upstreams\.google-keep: unknown upstream/);
+  fails(googleGrant({ openrouter: ["use"] }), /grants\.x\.google\.upstreams\.openrouter: openrouter is reached with openrouter, not google/);
+  fails(googleGrant({}), /grants\.x\.google\.upstreams: needs at least one upstream/);
+  fails(googleGrant({ "google-gmail": ["writ"] }), /grants\.x\.google\.upstreams\.google-gmail: unknown permission "writ"/);
+  fails(googleGrant({ "google-gmail": [] }), /grants\.x\.google\.upstreams\.google-gmail: needs at least one permission/);
+  fails(googleGrant({ "google-gmail": ["read"] }, "opencode-x"), /grants\.x\.google\.credential: opencode-x is for opencode/, { ...CREDENTIALS, ...OPENCODE_X });
   assert.throws(() => validate({ ...stateOf({}, CREDENTIALS), grants: { nobody: {} } }), /grants\.nobody: no such egressor/);
 });
 
 test("/routes reports the permissions an egressor holds, in the upstream's declared order, not the grant's", async () => {
   const config = load(google({ gmail: "drafts,read" }));
-  const entry = routesFor(view(config), "x").find((held) => held.id === "google-gmail");
+  const entry = routesFor(config, "x").find((held) => held.id === "google-gmail");
   assert.deepEqual(entry, { id: "google-gmail", prefix: "/google-gmail", permissions: ["read", "drafts"] });
 });
 
 test("OpenCode Go grant permits documented model, usage, and chat routes only", async () => {
-  const grants = { "opencode-go": { permissions: ["use"], credential: "opencode-x" } };
+  const grants = { opencode: { credential: "opencode-x", upstreams: { "opencode-go": ["use"] } } };
   const r = await router(grants, OPENCODE_X);
   try {
     const call = (method, path) => r.status(method, `/opencode-go/${path}`);
@@ -143,7 +146,7 @@ test("OpenCode Go grant permits documented model, usage, and chat routes only", 
   } finally {
     await r.close();
   }
-  assert.deepEqual(routesFor(view(load(grants, OPENCODE_X)), "x"), [{ id: "opencode-go", prefix: "/opencode-go", permissions: ["use"] }]);
+  assert.deepEqual(routesFor(load(grants, OPENCODE_X), "x"), [{ id: "opencode-go", prefix: "/opencode-go", permissions: ["use"] }]);
 });
 
 test("two credentials cannot hold one key, and the error names them, not the value", () => {
@@ -156,15 +159,15 @@ test("two credentials cannot hold one key, and the error names them, not the val
 });
 
 test("an egressor with no google grant reports no google upstream", async () => {
-  const state = load({ openrouter: { permissions: ["use"], credential: "openrouter-x" } }, { "openrouter-x": { kind: "key", issuer: "openrouter", key: "sk-or-v1-x" } });
-  assert.deepEqual(routesFor(view(state), "x").filter((entry) => entry.id.startsWith("google-")), []);
+  const state = load({ openrouter: { credential: "openrouter-x", upstreams: { openrouter: ["use"] } } }, { "openrouter-x": { kind: "key", issuer: "openrouter", key: "sk-or-v1-x" } });
+  assert.deepEqual(routesFor(state, "x").filter((entry) => entry.id.startsWith("google-")), []);
 });
 
 test("the snapshot lists egressors, upstreams, credentials and grants, and never an egressor or credential key value", () => {
   const state = load(google({ gmail: "read" }));
   const seen = view(state);
   assert.deepEqual(seen.credentials, [{ name: "google-x", kind: "oauth", issuer: "google", status: "present" }]);
-  assert.deepEqual(seen.grants, [{ egressor: "x", upstream: "google-gmail", permissions: ["read"], credential: "google-x" }]);
+  assert.deepEqual(seen.grants, { x: { google: { credential: "google-x", upstreams: { "google-gmail": ["read"] } } } });
   assert.deepEqual(seen.usage, []);
   const text = JSON.stringify(seen);
   for (const secret of [KEY_X, CREDENTIALS["google-x"].access, CREDENTIALS["google-x"].refresh, GOOGLE_CLIENT.clientSecret]) assert.equal(text.includes(secret), false);

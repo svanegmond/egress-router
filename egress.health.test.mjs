@@ -124,7 +124,7 @@ test("the record round-trips through usage.json across a restart, and the gauge 
   const serve = async (usage, fetchImpl) => listen((await fixtureStore()).store, { usage, port: 0, host: "127.0.0.1", log: () => {}, fetch: fetchImpl });
   try {
     const first = await openUsage(file, { warn: () => {} });
-    const one = await serve(first, async () => new Response("{}", { status: 429, headers: { "x-codex-primary-used-percent": "42.5" } }));
+    const one = await serve(first, async () => new Response("{}", { status: 429, headers: { "x-codex-primary-used-percent": "42.5", "x-codex-primary-window-minutes": "300" } }));
     try {
       await fetch(`http://127.0.0.1:${one.port}/openai-codex/codex/responses`, { method: "POST", headers: { authorization: `Bearer ${EGRESSOR_KEYS.main}` }, body: "{}" });
     } finally {
@@ -137,7 +137,7 @@ test("the record round-trips through usage.json across a restart, and the gauge 
     assert.deepEqual(second.credentials(), first.credentials());
     const [record] = second.credentials();
     assert.equal(record.status, 429);
-    assert.deepEqual(record.windows, { "5h": 42.5 });
+    assert.deepEqual(record.windows, { "5h": { used: 42.5, seconds: 18_000 } });
     assert.ok(record.renewed);
     const two = await serve(second, async () => new Response("{}"));
     try {
@@ -171,12 +171,24 @@ test("a reply that lands after its credential was deleted does not bring the rec
   }
 });
 
-test("headroom keeps its own time: a later reply without headroom headers moves status and at, not windowsAt", () => {
+test("headroom keeps its own time: a later reply without windows moves status and at, not windowsAt", () => {
   let time = new Date("2026-01-15T10:00:00.000Z");
   const usage = createUsage({ now: () => time });
-  const names = { headers: { "5h": "x-codex-primary-used-percent" } };
-  usage.reply("codex", 200, { "x-codex-primary-used-percent": "42.5" }, names);
+  usage.reply("codex", 200, { "5h": { used: 42.5, seconds: 18_000 } });
   time = new Date("2026-01-15T10:05:00.000Z");
-  usage.reply("codex", 401, {}, names);
-  assert.deepEqual(usage.seen("codex"), { status: 401, at: "2026-01-15T10:05:00.000Z", windows: { "5h": 42.5 }, windowsAt: "2026-01-15T10:00:00.000Z" });
+  usage.reply("codex", 401);
+  assert.deepEqual(usage.seen("codex"), { status: 401, at: "2026-01-15T10:05:00.000Z", windows: { "5h": { used: 42.5, seconds: 18_000 } }, windowsAt: "2026-01-15T10:00:00.000Z" });
+});
+
+test("a window reported without a reset keeps the held reset while it is ahead, and loses it once it has passed", () => {
+  let time = new Date("2026-01-15T10:00:00.000Z");
+  const usage = createUsage({ now: () => time });
+  const resetsAt = Date.parse("2026-01-15T12:00:00.000Z");
+  usage.reply("claude", 200, { "5h": { used: 10, seconds: 18_000, resetsAt } });
+  time = new Date("2026-01-15T11:00:00.000Z");
+  usage.reply("claude", 200, { "5h": { used: 20, seconds: 18_000 } });
+  assert.deepEqual(usage.seen("claude").windows, { "5h": { used: 20, seconds: 18_000, resetsAt: "2026-01-15T12:00:00.000Z" } });
+  time = new Date("2026-01-15T13:00:00.000Z");
+  usage.reply("claude", 200, { "5h": { used: 1, seconds: 18_000 } });
+  assert.deepEqual(usage.seen("claude").windows, { "5h": { used: 1, seconds: 18_000 } });
 });

@@ -5,6 +5,19 @@ export const rule = (methods, path) => Object.freeze({ methods, path });
 export const ID = "[A-Za-z0-9_-]+";
 export const at = (source) => new RegExp(`^${source}(\\?.*)?$`);
 
+/** A rule as a person reads it: `GET gmail/v1/users/me/messages/{id}`, `any api/v1/...`. A trailing optional query is dropped. */
+export function describeRule({ methods, path }) {
+  const shown = path.source
+    .replaceAll("\\/", "/")
+    .replace(/^\^/, "")
+    .replace(/(\(\\\?\.\*\)\?|\(\\\?\|\$\))?\$$/, "")
+    .replaceAll(ID, "{id}")
+    .replaceAll("[^?/]+", "{range}")
+    .replaceAll("\\?", "?")
+    .replace(/\/$/, "/…");
+  return `${methods === null ? "ANY" : methods.join(" ")} ${shown}`;
+}
+
 export function permitted(rules, method, rest) {
   return rules.some((entry) => (entry.methods === null || entry.methods.includes(method)) && entry.path.test(rest));
 }

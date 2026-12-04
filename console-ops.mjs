@@ -147,6 +147,14 @@ export const OPS = {
     return ok({ key });
   },
 
+  async "egressor-rotate-key"(ctx, args) {
+    const id = string(args, "id");
+    if (!Object.hasOwn(ctx.store.get().egressors, id)) throw new Refusal(`egressor ${id} does not exist`);
+    const key = randomBytes(32).toString("base64url");
+    await save(ctx, (state) => ({ ...state, egressors: { ...state.egressors, [id]: { key } } }));
+    return ok({ key });
+  },
+
   async "egressor-delete"(ctx, args) {
     const id = string(args, "id");
     if (!Object.hasOwn(ctx.store.get().egressors, id)) throw new Refusal(`egressor ${id} does not exist`);
