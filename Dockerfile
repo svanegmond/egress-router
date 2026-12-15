@@ -1,4 +1,5 @@
-# Build: docker build -t egress-router:local .
+# Shared egress router image. Build: docker build -t swf-egress:local egress
+# Host wiring (Compose, unit, state directory) stays in infra.
 FROM node:22-bookworm-slim
 WORKDIR /opt/egress
 COPY . ./

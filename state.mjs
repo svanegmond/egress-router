@@ -142,7 +142,7 @@ export function missingCredentials(state) {
  * save is logged and counted, and the next save writes the whole state again; the promise `update` returns settles
  * once its save has been tried, with null when it landed or the failure's error code. `dir` is the state directory.
  */
-export function createStateStore({ file, state, warn = (line) => console.error(line) }) {
+function createStateStore({ file, state, warn = (line) => console.error(line) }) {
   let current = state;
   let failed = 0;
   let sequence = 0;
@@ -180,7 +180,7 @@ export function createStateStore({ file, state, warn = (line) => console.error(l
 }
 
 /** Reads and validates the state file, or throws saying why, without quoting its content. */
-export async function openState(file) {
+export async function openState(file, { warn } = {}) {
   let source;
   try {
     source = await readFile(file, "utf8");
@@ -194,7 +194,7 @@ export async function openState(file) {
     throw new Error(`state file ${file} is not JSON`);
   }
   try {
-    return createStateStore({ file, state: validate(parsed) });
+    return createStateStore({ file, state: validate(parsed), warn });
   } catch (error) {
     throw new Error(`state file ${file}: ${error.message}`);
   }

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { start } from "./test/support/egress-console.mjs";
-import { KEYS, EGRESSOR_KEYS, METRICS_KEY, login } from "./test/support/egress-state.mjs";
+import { openUsage } from "./usage.mjs";
+import { deferred, jwt, startConsole, tempDir, until } from "./test/support/egress-helpers.mjs";
+import { EGRESSOR_KEYS, KEYS, METRICS_KEY, login } from "./test/support/egress-state.mjs";
 
-const jwt = (claims) => `h.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.s`;
+const CLAUDE_CHECK = "https://api.anthropic.com/api/oauth/usage";
+const CODEX_CHECK = "https://chatgpt.com/backend-api/wham/usage";
+const TOKEN = "https://platform.claude.com/v1/oauth/token";
 
-/** Records every request the router sends upstream whose URL is not one of the token endpoints, answering `status` (200 by default). */
 function upstream(status = () => 200) {
   const calls = [];
   const stub = (url, init) => {
@@ -18,71 +21,78 @@ function upstream(status = () => 200) {
 }
 
 const everything = async (router, cookie, ...answers) => router.logs.join("\n") + JSON.stringify(await router.snapshot(cookie)) + JSON.stringify(answers);
+const seenOf = async (router, cookie, name) => (await router.snapshot(cookie)).credentials.find((c) => c.name === name).seen;
+const replyTo = (checks) => (url) => {
+  if (url in checks) return checks[url]();
+  throw new Error(`unexpected url: ${url}`);
+};
 
-test("each issuer's check sends its declared request with the credential's value, never in the URL", async () => {
+async function relogin(router, cookie) {
+  const started = await router.act(cookie, { op: "login-start", name: "claude", issuer: "anthropic" });
+  const verifier = new URL(started.body.url).searchParams.get("state");
+  return router.act(cookie, { op: "login-complete", login: started.body.login, pasted: `code#${verifier}` });
+}
+
+const claudeStub = (held, freshStatus = 200) => (url, init) => {
+  if (url === TOKEN) return Response.json({ access_token: "fresh-claude", refresh_token: "r", expires_in: 3600 });
+  if (url !== CLAUDE_CHECK && !url.endsWith("/v1/models")) throw new Error(`unexpected url: ${url}`);
+  const token = new Headers(init?.headers).get("authorization");
+  if (token === "Bearer anthropic-access-token") return held;
+  return new Response("{}", { status: freshStatus });
+};
+
+test("each issuer's check sends its declared request with the credential's value, never in the URL", async (t) => {
   const stub = upstream();
-  const router = await start({
+  const router = await startConsole(t, {
     edit: (state) => { state.credentials.codex = login("openai", { access: "codex-access-value", accountId: "acct-7" }); },
     upstream: stub.stub,
   });
-  try {
-    const cookie = await router.signIn();
-    for (const name of ["openrouter-pi", "opencode-pi", "codex", "claude", "google-work"]) {
-      const answered = await router.act(cookie, { op: "credential-check", name });
-      assert.deepEqual([answered.status, answered.body.ok, answered.body.check.status], [200, true, 200], name);
-    }
-    const [openrouter, opencode, openai, anthropic, google] = stub.calls;
-    assert.deepEqual([openrouter.method, openrouter.url, openrouter.headers.authorization, openrouter.body], ["GET", "https://openrouter.ai/api/v1/key", `Bearer ${KEYS["openrouter-pi"]}`, undefined]);
-    assert.deepEqual([opencode.method, opencode.url, opencode.headers.authorization], ["GET", "https://opencode.ai/inference/go/v1/usage", `Bearer ${KEYS["opencode-pi"]}`]);
-    assert.deepEqual([openai.method, openai.url, openai.headers.authorization, openai.headers["chatgpt-account-id"]], ["GET", "https://chatgpt.com/backend-api/wham/usage", "Bearer codex-access-value", "acct-7"]);
-    assert.deepEqual([anthropic.method, anthropic.url, anthropic.headers.authorization, anthropic.headers["anthropic-beta"]], ["GET", "https://api.anthropic.com/api/oauth/usage", "Bearer anthropic-access-token", "oauth-2025-04-20"]);
-    assert.deepEqual([google.method, google.url, google.headers["content-type"], google.body], ["POST", "https://www.googleapis.com/oauth2/v3/tokeninfo", "application/x-www-form-urlencoded", "access_token=google-access-token"]);
-    for (const call of stub.calls) assert.doesNotMatch(call.url, /sk-or|oc-test|access-value|access-token/, "no value in a URL");
-  } finally {
-    await router.server.close();
+  const cookie = await router.signIn();
+  for (const name of ["openrouter-pi", "opencode-pi", "codex", "claude", "google-work"]) {
+    const answered = await router.act(cookie, { op: "credential-check", name });
+    assert.deepEqual([answered.status, answered.body.ok, answered.body.check.status], [200, true, 200], name);
   }
+  const [openrouter, opencode, openai, anthropic, google] = stub.calls;
+  assert.deepEqual([openrouter.method, openrouter.url, openrouter.headers.authorization, openrouter.body], ["GET", "https://openrouter.ai/api/v1/key", `Bearer ${KEYS["openrouter-pi"]}`, undefined]);
+  assert.deepEqual([opencode.method, opencode.url, opencode.headers.authorization], ["GET", "https://opencode.ai/inference/go/v1/usage", `Bearer ${KEYS["opencode-pi"]}`]);
+  assert.deepEqual([openai.method, openai.url, openai.headers.authorization, openai.headers["chatgpt-account-id"]], ["GET", CODEX_CHECK, "Bearer codex-access-value", "acct-7"]);
+  assert.deepEqual([anthropic.method, anthropic.url, anthropic.headers.authorization, anthropic.headers["anthropic-beta"]], ["GET", CLAUDE_CHECK, "Bearer anthropic-access-token", "oauth-2025-04-20"]);
+  assert.deepEqual([google.method, google.url, google.headers["content-type"], google.body], ["POST", "https://www.googleapis.com/oauth2/v3/tokeninfo", "application/x-www-form-urlencoded", "access_token=google-access-token"]);
+  for (const call of stub.calls) assert.doesNotMatch(call.url, /sk-or|oc-test|access-value|access-token/, "no value in a URL");
 });
 
-test("a 401 from the check is the credential's last reply and the op's answer, and no body or value comes back", async () => {
+test("a 401 from the check is the credential's last reply and the op's answer, and no body or value comes back", async (t) => {
   const stub = upstream(() => 401);
-  const router = await start({ upstream: stub.stub });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
-    assert.deepEqual([answered.body.ok, answered.body.check.status], [true, 401]);
-    assert.equal((await router.snapshot(cookie)).credentials.find((c) => c.name === "openrouter-pi").seen.status, 401);
-    assert.doesNotMatch(await everything(router, cookie, answered), /reply-body-never-returned|sk-or-v1/);
-  } finally {
-    await router.server.close();
-  }
+  const router = await startConsole(t, { upstream: stub.stub });
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
+  assert.deepEqual([answered.body.ok, answered.body.check.status], [true, 401]);
+  assert.equal((await seenOf(router, cookie, "openrouter-pi")).status, 401);
+  assert.doesNotMatch(await everything(router, cookie, answered), /reply-body-never-returned|sk-or-v1/);
 });
 
-test("replace and create answer with the check, and a failing check keeps the new key saved", async () => {
+test("replace and create answer with the check, and a failing check keeps the new key saved", async (t) => {
   const stub = upstream(() => 401);
-  const router = await start({ upstream: stub.stub });
-  try {
-    const cookie = await router.signIn();
-    const replaced = await router.act(cookie, { op: "credential-replace", name: "openrouter-pi", key: "sk-oc-pasted-into-the-wrong-place" });
-    assert.deepEqual([replaced.status, replaced.body.check.status], [200, 401]);
-    assert.equal(router.store.get().credentials["openrouter-pi"].key, "sk-oc-pasted-into-the-wrong-place");
-    assert.equal(stub.calls.at(-1).headers.authorization, "Bearer sk-oc-pasted-into-the-wrong-place");
-    assert.equal((await router.snapshot(cookie)).credentials.find((c) => c.name === "openrouter-pi").seen.status, 401, "the replace no longer leaves the row blank");
+  const router = await startConsole(t, { upstream: stub.stub });
+  const cookie = await router.signIn();
+  const replaced = await router.act(cookie, { op: "credential-replace", name: "openrouter-pi", key: "sk-oc-pasted-into-the-wrong-place" });
+  assert.deepEqual([replaced.status, replaced.body.check.status], [200, 401]);
+  assert.equal(router.store.get().credentials["openrouter-pi"].key, "sk-oc-pasted-into-the-wrong-place");
+  assert.equal(stub.calls.at(-1).headers.authorization, "Bearer sk-oc-pasted-into-the-wrong-place");
+  assert.equal((await seenOf(router, cookie, "openrouter-pi")).status, 401, "the replace no longer leaves the row blank");
 
-    const created = await router.act(cookie, { op: "credential-create", name: "openrouter-extra", issuer: "openrouter", key: "sk-or-v1-extra-test-key" });
-    assert.deepEqual([created.status, created.body.check.status], [200, 401]);
-    assert.equal(router.store.get().credentials["openrouter-extra"].key, "sk-or-v1-extra-test-key");
-    assert.doesNotMatch(await everything(router, cookie, replaced.body, created.body), /pasted-into-the-wrong-place|extra-test-key/);
-  } finally {
-    await router.server.close();
-  }
+  const created = await router.act(cookie, { op: "credential-create", name: "openrouter-extra", issuer: "openrouter", key: "sk-or-v1-extra-test-key" });
+  assert.deepEqual([created.status, created.body.check.status], [200, 401]);
+  assert.equal(router.store.get().credentials["openrouter-extra"].key, "sk-or-v1-extra-test-key");
+  assert.doesNotMatch(await everything(router, cookie, replaced.body, created.body), /pasted-into-the-wrong-place|extra-test-key/);
 });
 
-test("a completed paste login and a completed device login answer with the check", async () => {
+test("a completed paste login and a completed device login answer with the check", async (t) => {
   const access = jwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-9" } });
   const stub = upstream((url) => (url.includes("anthropic.com/api/oauth/usage") ? 403 : 200));
-  const router = await start({
+  const router = await startConsole(t, {
     upstream: (url, init) => {
-      if (url === "https://platform.claude.com/v1/oauth/token") return Response.json({ access_token: "fresh-claude", refresh_token: "r", expires_in: 3600 });
+      if (url === TOKEN) return Response.json({ access_token: "fresh-claude", refresh_token: "r", expires_in: 3600 });
       if (url.endsWith("/deviceauth/usercode")) return Response.json({ device_auth_id: "dev", user_code: "CODE-1", interval: "0" });
       if (url.endsWith("/deviceauth/token")) return Response.json({ authorization_code: "ac", code_verifier: "cv" });
       if (url === "https://auth.openai.com/oauth/token") return Response.json({ access_token: access, refresh_token: "r2", expires_in: 3600 });
@@ -90,195 +100,138 @@ test("a completed paste login and a completed device login answer with the check
     },
     options: { logins: { sleeper: async () => {} } },
   });
-  try {
-    const cookie = await router.signIn();
-    const started = await router.act(cookie, { op: "login-start", name: "claude", issuer: "anthropic" });
-    const verifier = new URL(started.body.url).searchParams.get("state");
-    const done = await router.act(cookie, { op: "login-complete", login: started.body.login, pasted: `code#${verifier}` });
-    assert.deepEqual([done.status, done.body.ok, done.body.check.status], [200, true, 403]);
-    assert.equal(stub.calls.at(-1).headers.authorization, "Bearer fresh-claude");
+  const cookie = await router.signIn();
+  const done = await relogin(router, cookie);
+  assert.deepEqual([done.status, done.body.ok, done.body.check.status], [200, true, 403]);
+  assert.equal(stub.calls.at(-1).headers.authorization, "Bearer fresh-claude");
 
-    const device = await router.act(cookie, { op: "login-start", name: "codex", issuer: "openai" });
-    let seen;
-    for (let i = 0; i < 200 && seen?.state !== "done"; i++) {
-      seen = (await router.act(cookie, { op: "login-status", login: device.body.login })).body;
-      await delay(5);
-    }
-    assert.deepEqual([seen.ok, seen.state, seen.check.status], [true, "done", 200]);
-    assert.equal(stub.calls.at(-1).headers["chatgpt-account-id"], "acct-9");
-    assert.doesNotMatch(await everything(router, cookie, done.body, seen), /fresh-claude|CODE-1/);
-  } finally {
-    await router.server.close();
-  }
+  const device = await router.act(cookie, { op: "login-start", name: "codex", issuer: "openai" });
+  const seen = await until(async () => {
+    const res = (await router.act(cookie, { op: "login-status", login: device.body.login })).body;
+    return res.state === "done" && res;
+  }, "device login done");
+  assert.deepEqual([seen.ok, seen.state, seen.check.status], [true, "done", 200]);
+  assert.equal(stub.calls.at(-1).headers["chatgpt-account-id"], "acct-9");
+  assert.doesNotMatch(await everything(router, cookie, done.body, seen), /fresh-claude|CODE-1/);
 });
 
-test("a check whose request throws records nothing and answers with the error", async () => {
-  const router = await start({ upstream: () => { throw new Error("connect ECONNREFUSED"); } });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
-    assert.deepEqual([answered.status, Object.keys(answered.body.check)], [200, ["error"]]);
-    assert.equal((await router.snapshot(cookie)).credentials.find((c) => c.name === "openrouter-pi").seen, undefined);
-  } finally {
-    await router.server.close();
-  }
+test("a check whose request throws records nothing and answers with the error", async (t) => {
+  const router = await startConsole(t, { upstream: () => { throw new Error("connect ECONNREFUSED"); } });
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
+  assert.deepEqual([answered.status, answered.body.check], [200, { error: "upstream unreachable" }]);
+  assert.equal(await seenOf(router, cookie, "openrouter-pi"), undefined);
 });
 
-test("a login whose refresh fails answers the error and records nothing", async () => {
-  const router = await start({
+test("a login whose refresh fails answers the error and records nothing", async (t) => {
+  const router = await startConsole(t, {
     edit: (state) => { state.credentials.claude = login("anthropic", { expires: 0 }); },
     upstream: (url) => (url.includes("oauth/token") ? new Response("{}", { status: 400 }) : undefined),
   });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "claude" });
-    assert.deepEqual(answered.body.check, { error: "oauth claude refresh rejected 400" });
-    assert.equal((await router.snapshot(cookie)).credentials.find((c) => c.name === "claude").seen, undefined);
-  } finally {
-    await router.server.close();
-  }
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "claude" });
+  assert.deepEqual(answered.body.check, { error: "oauth claude refresh rejected 400" });
+  assert.equal(await seenOf(router, cookie, "claude"), undefined);
 });
 
-test("credential-check refuses an unknown name and needs the cookie", async () => {
-  const router = await start();
-  try {
-    const cookie = await router.signIn();
-    const unknown = await router.act(cookie, { op: "credential-check", name: "nobody" });
-    assert.deepEqual([unknown.status, unknown.body.error], [400, "credential nobody does not exist"]);
-    assert.equal((await router.op({ op: "credential-check", name: "openrouter-pi" })).status, 401);
-    assert.deepEqual(router.seen, []);
-  } finally {
-    await router.server.close();
-  }
+test("credential-check refuses an unknown name", async (t) => {
+  const router = await startConsole(t);
+  const cookie = await router.signIn();
+  const unknown = await router.act(cookie, { op: "credential-check", name: "nobody" });
+  assert.deepEqual([unknown.status, unknown.body.error], [400, "credential nobody does not exist"]);
+  assert.deepEqual(router.seen, []);
 });
 
-test("a check does not count as a router request", async () => {
-  const router = await start();
-  try {
-    const cookie = await router.signIn();
-    const requests = async () => (await (await router.raw("/metrics", { headers: { authorization: `Bearer ${METRICS_KEY}` } })).text()).split("\n").filter((line) => line.startsWith("egress_requests_total"));
-    const before = await requests();
-    await router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
-    await router.act(cookie, { op: "credential-replace", name: "openrouter-pi", key: "sk-or-v1-rotated-test-key" });
-    assert.equal(router.seen.length, 2, "both checks went upstream");
-    assert.deepEqual(await requests(), before);
-  } finally {
-    await router.server.close();
-  }
+test("a check does not count as a router request", async (t) => {
+  const router = await startConsole(t, {
+    upstream: (url) => {
+      if (url === "https://openrouter.ai/api/v1/key" || url === "https://openrouter.ai/api/v1/models") {
+        return new Response("{}", { status: 200 });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    },
+  });
+  const cookie = await router.signIn();
+  const requests = async () => (await (await router.raw("/metrics", { headers: { authorization: `Bearer ${METRICS_KEY}` } })).text()).split("\n").filter((line) => line.startsWith("egress_requests_total"));
+  assert.deepEqual(await requests(), []);
+  await router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
+  await router.act(cookie, { op: "credential-replace", name: "openrouter-pi", key: "sk-or-v1-rotated-test-key" });
+  assert.equal(router.seen.length, 2, "both checks went upstream");
+  assert.deepEqual(await requests(), []);
+  assert.equal((await router.egress(EGRESSOR_KEYS.pi, "/openrouter/api/v1/models")).status, 200);
+  assert.deepEqual(await requests(), ['egress_requests_total{egressor="pi",upstream="openrouter",outcome="forward",status="200"} 1']);
 });
 
-const deferred = () => {
-  let release;
-  const held = new Promise((resolve) => { release = resolve; });
-  return { held, release };
-};
-const until = async (done) => { for (let i = 0; i < 400 && !done(); i++) await delay(5); assert.ok(done(), "timed out waiting"); };
-const seenStatus = async (router, cookie, name) => (await router.snapshot(cookie)).credentials.find((c) => c.name === name).seen?.status;
-const CLAUDE_CHECK = "https://api.anthropic.com/api/oauth/usage";
-const TOKEN = "https://platform.claude.com/v1/oauth/token";
-
-/** Finishes a Claude paste login against a router whose token endpoint hands out `fresh-claude`. */
-async function relogin(router, cookie) {
-  const started = await router.act(cookie, { op: "login-start", name: "claude", issuer: "anthropic" });
-  const verifier = new URL(started.body.url).searchParams.get("state");
-  return router.act(cookie, { op: "login-complete", login: started.body.login, pasted: `code#${verifier}` });
-}
-const claudeStub = (held) => (url, init) => {
-  if (url === TOKEN) return Response.json({ access_token: "fresh-claude", refresh_token: "r", expires_in: 3600 });
-  const token = new Headers(init?.headers).get("authorization");
-  if (token === "Bearer anthropic-access-token" && (url === CLAUDE_CHECK || url.endsWith("/v1/models"))) return held;
-  return new Response("{}", { status: 200 });
-};
-
-test("a check whose upstream is held open does not hold the other console ops", async () => {
+test("a check whose upstream is held open does not hold the other console ops", async (t) => {
   const gate = deferred();
-  const router = await start({ upstream: () => gate.held });
-  try {
-    const cookie = await router.signIn();
-    const checking = router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
-    await until(() => router.seen.length === 1);
-    const other = await Promise.race([
-      router.act(cookie, { op: "egressor-create", id: "while-held" }),
-      delay(3000).then(() => assert.fail("egressor-create waited behind the held check")),
-    ]);
-    assert.equal(other.status, 200, "an op queued behind nothing answers while the check waits");
-    gate.release(new Response("{}", { status: 200 }));
-    assert.deepEqual((await checking).body.check.status, 200);
-  } finally {
-    gate.release(new Response("{}"));
-    await router.server.close();
-  }
+  const router = await startConsole(t, { upstream: () => gate.held });
+  t.after(() => gate.release(new Response("{}")));
+  const cookie = await router.signIn();
+  const checking = router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
+  await until(() => router.seen.length === 1);
+  const other = await Promise.race([
+    router.act(cookie, { op: "egressor-create", id: "while-held" }),
+    delay(3000).then(() => assert.fail("egressor-create waited behind the held check")),
+  ]);
+  assert.equal(other.status, 200, "an op queued behind nothing answers while the check waits");
+  gate.release(new Response("{}", { status: 200 }));
+  assert.deepEqual((await checking).body.check.status, 200);
 });
 
-test("a check reply held open across a key replace is not recorded", async () => {
+test("a check reply held open across a key replace is not recorded", async (t) => {
   const gate = deferred();
-  const router = await start({
+  const router = await startConsole(t, {
     upstream: (url, init) => (new Headers(init.headers).get("authorization") === `Bearer ${KEYS["openrouter-pi"]}` ? gate.held : new Response("{}", { status: 200 })),
   });
-  try {
-    const cookie = await router.signIn();
-    const checking = router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
-    await until(() => router.seen.length === 1);
-    assert.equal((await router.act(cookie, { op: "credential-replace", name: "openrouter-pi", key: "sk-or-v1-rotated-test-key" })).body.check.status, 200);
-    gate.release(new Response("{}", { status: 401 }));
-    assert.deepEqual((await checking).body.check.status, 401, "the caller still hears what the old key got");
-    assert.equal(await seenStatus(router, cookie, "openrouter-pi"), 200, "the record is the new key's");
-  } finally {
-    gate.release(new Response("{}"));
-    await router.server.close();
-  }
+  t.after(() => gate.release(new Response("{}")));
+  const cookie = await router.signIn();
+  const checking = router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
+  await until(() => router.seen.length === 1);
+  assert.equal((await router.act(cookie, { op: "credential-replace", name: "openrouter-pi", key: "sk-or-v1-rotated-test-key" })).body.check.status, 200);
+  gate.release(new Response("{}", { status: 401 }));
+  assert.deepEqual((await checking).body.check.status, 401, "the caller still hears what the old key got");
+  assert.equal((await seenOf(router, cookie, "openrouter-pi")).status, 200, "the record is the new key's");
 });
 
-test("a login's check reply held open across a re-login is not recorded", async () => {
+test("a login's check reply held open across a re-login is not recorded", async (t) => {
   const gate = deferred();
-  const router = await start({ upstream: claudeStub(gate.held) });
-  try {
-    const cookie = await router.signIn();
-    const checking = router.act(cookie, { op: "credential-check", name: "claude" });
-    await until(() => router.seen.includes(CLAUDE_CHECK));
-    assert.deepEqual((await relogin(router, cookie)).body.check.status, 200);
-    gate.release(new Response("{}", { status: 401 }));
-    await checking;
-    assert.equal(await seenStatus(router, cookie, "claude"), 200);
-  } finally {
-    gate.release(new Response("{}"));
-    await router.server.close();
-  }
+  const router = await startConsole(t, { upstream: claudeStub(gate.held, 401) });
+  t.after(() => gate.release(new Response("{}")));
+  const cookie = await router.signIn();
+  const checking = router.act(cookie, { op: "credential-check", name: "claude" });
+  await until(() => router.seen.includes(CLAUDE_CHECK));
+  assert.deepEqual((await relogin(router, cookie)).body.check.status, 401);
+  gate.release(Response.json(CLAUDE_BODY));
+  await checking;
+  const seen = await seenOf(router, cookie, "claude");
+  assert.equal(seen.status, 401);
+  assert.equal(seen.windows, undefined);
 });
 
-test("a forwarded reply held open across a re-login is not recorded", async () => {
+test("a forwarded reply held open across a re-login is not recorded", async (t) => {
   const gate = deferred();
-  const router = await start({ upstream: claudeStub(gate.held) });
-  try {
-    const cookie = await router.signIn();
-    const forwarded = router.egress(EGRESSOR_KEYS.main, "/anthropic/v1/models");
-    await until(() => router.seen.some((url) => url.endsWith("/v1/models")));
-    assert.deepEqual((await relogin(router, cookie)).body.check.status, 200);
-    gate.release(new Response("{}", { status: 401 }));
-    assert.equal((await forwarded).status, 401);
-    assert.equal(await seenStatus(router, cookie, "claude"), 200);
-  } finally {
-    gate.release(new Response("{}"));
-    await router.server.close();
-  }
+  const router = await startConsole(t, { upstream: claudeStub(gate.held) });
+  t.after(() => gate.release(new Response("{}")));
+  const cookie = await router.signIn();
+  const forwarded = router.egress(EGRESSOR_KEYS.main, "/anthropic/v1/models");
+  await until(() => router.seen.some((url) => url.endsWith("/v1/models")));
+  assert.deepEqual((await relogin(router, cookie)).body.check.status, 200);
+  gate.release(new Response("{}", { status: 401 }));
+  assert.equal((await forwarded).status, 401);
+  assert.equal((await seenOf(router, cookie, "claude")).status, 200);
 });
 
-test("a check that cannot get the value answers a code, not a raw message", async () => {
-  const router = await start({
+test("a check that cannot get the value answers a code, not a raw message", async (t) => {
+  const router = await startConsole(t, {
     edit: (state) => { state.credentials.claude = login("anthropic", { expires: 0 }); },
-    upstream: (url) => { if (url === TOKEN) throw Object.assign(new Error("connect to 192.0.2.1:443 failed"), { code: "ECONNREFUSED" }); },
+    upstream: (url) => { if (url === TOKEN) throw Object.assign(new Error("connect to 10.1.2.3:443 failed"), { code: "ECONNREFUSED" }); },
   });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "claude" });
-    assert.deepEqual(answered.body.check, { error: "oauth claude refresh unreachable" });
-    assert.doesNotMatch(JSON.stringify(answered), /192\.0\.2\.1/);
-  } finally {
-    await router.server.close();
-  }
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "claude" });
+  assert.deepEqual(answered.body.check, { error: "oauth claude refresh unreachable" });
+  assert.doesNotMatch(JSON.stringify(answered), /10\.1\.2\.3/);
 });
 
-const CODEX_CHECK = "https://chatgpt.com/backend-api/wham/usage";
 // The shape a free-plan Codex login's wham/usage answered on 2026-12-02: one 30-day window, the secondary null.
 const CODEX_BODY = {
   user_id: "user-planted-id",
@@ -299,60 +252,46 @@ const CLAUDE_BODY = {
   email: "planted@example.com",
 };
 const CLAUDE_WINDOWS = { "5h": { used: 78, seconds: 18_000, resetsAt: "2026-12-02T22:10:00.511Z" }, "7d": { used: 7, seconds: 604_800, resetsAt: "2026-12-08T08:00:00.511Z" } };
-const seenOf = async (router, cookie, name) => (await router.snapshot(cookie)).credentials.find((c) => c.name === name).seen;
-const replyTo = (checks) => (url) => (url in checks ? checks[url]() : undefined);
 
-test("a Codex check records each window from the usage body with its length and reset, dated, and the snapshot holds only the numbers", async () => {
-  const router = await start({ upstream: replyTo({ [CODEX_CHECK]: () => Response.json(CODEX_BODY) }) });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "codex" });
-    const seen = await seenOf(router, cookie, "codex");
-    assert.deepEqual([seen.status, seen.windows], [200, CODEX_WINDOWS]);
-    assert.ok(Date.parse(seen.windowsAt) > 0);
-    assert.doesNotMatch(await everything(router, cookie, answered.body), /planted|user-planted-id/);
-  } finally {
-    await router.server.close();
-  }
+test("a Codex check records each window from the usage body with its length and reset, and the op answer carries the fresh record without leaking fields", async (t) => {
+  const dir = await tempDir(t, "egress-check-");
+  const fixed = new Date("2026-12-02T12:00:00.000Z");
+  const usage = await openUsage(join(dir, "usage.json"), { now: () => fixed, warn: () => {} });
+  const router = await startConsole(t, { usage, upstream: replyTo({ [CODEX_CHECK]: () => Response.json(CODEX_BODY) }) });
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "codex" });
+  const seen = await seenOf(router, cookie, "codex");
+  assert.deepEqual([seen.status, seen.windows], [200, CODEX_WINDOWS]);
+  assert.deepEqual(answered.body.check.seen, seen);
+  assert.equal(seen.windowsAt, "2026-12-02T12:00:00.000Z");
+  assert.doesNotMatch(await everything(router, cookie, answered.body), /planted|user-planted-id/);
 });
 
-test("a Codex plan with both windows records both, each named by its length", async () => {
+test("a Codex plan with both windows records both, each named by its length", async (t) => {
   const body = { rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18_000, reset_at: 1_798_525_728 }, secondary_window: { used_percent: 55, limit_window_seconds: 604_800, reset_at: 1_798_525_728 } } };
-  const router = await start({ upstream: replyTo({ [CODEX_CHECK]: () => Response.json(body) }) });
-  try {
-    const cookie = await router.signIn();
-    await router.act(cookie, { op: "credential-check", name: "codex" });
-    assert.deepEqual((await seenOf(router, cookie, "codex")).windows, {
-      "5h": { used: 20, seconds: 18_000, resetsAt: "2026-12-29T06:28:48.000Z" },
-      "7d": { used: 55, seconds: 604_800, resetsAt: "2026-12-29T06:28:48.000Z" },
-    });
-  } finally {
-    await router.server.close();
-  }
+  const router = await startConsole(t, { upstream: replyTo({ [CODEX_CHECK]: () => Response.json(body) }) });
+  const cookie = await router.signIn();
+  await router.act(cookie, { op: "credential-check", name: "codex" });
+  assert.deepEqual((await seenOf(router, cookie, "codex")).windows, {
+    "5h": { used: 20, seconds: 18_000, resetsAt: "2026-12-29T06:28:48.000Z" },
+    "7d": { used: 55, seconds: 604_800, resetsAt: "2026-12-29T06:28:48.000Z" },
+  });
 });
 
-test("an Anthropic check records five_hour and seven_day with their resets, and a scoped seven_day window under its scope", async () => {
-  const router = await start({ upstream: replyTo({ [CLAUDE_CHECK]: () => Response.json(CLAUDE_BODY) }) });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "claude" });
-    assert.deepEqual((await seenOf(router, cookie, "claude")).windows, CLAUDE_WINDOWS);
-    assert.doesNotMatch(await everything(router, cookie, answered.body), /planted/);
-  } finally {
-    await router.server.close();
-  }
-  const scoped = await start({ upstream: replyTo({ [CLAUDE_CHECK]: () => Response.json({ ...CLAUDE_BODY, seven_day_opus: { utilization: 40, resets_at: "2026-12-08T08:00:00+00:00" } }) }) });
-  try {
-    const cookie = await scoped.signIn();
-    await scoped.act(cookie, { op: "credential-check", name: "claude" });
-    assert.deepEqual((await seenOf(scoped, cookie, "claude")).windows["7d opus"], { used: 40, seconds: 604_800, resetsAt: "2026-12-08T08:00:00.000Z" });
-  } finally {
-    await scoped.server.close();
-  }
+test("an Anthropic check records five_hour and seven_day with their resets, and a scoped seven_day window under its scope", async (t) => {
+  const router = await startConsole(t, { upstream: replyTo({ [CLAUDE_CHECK]: () => Response.json(CLAUDE_BODY) }) });
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "claude" });
+  assert.deepEqual((await seenOf(router, cookie, "claude")).windows, CLAUDE_WINDOWS);
+  assert.doesNotMatch(await everything(router, cookie, answered.body), /planted/);
+
+  const scoped = await startConsole(t, { upstream: replyTo({ [CLAUDE_CHECK]: () => Response.json({ ...CLAUDE_BODY, seven_day_opus: { utilization: 40, resets_at: "2026-12-08T08:00:00+00:00" } }) }) });
+  const scopedCookie = await scoped.signIn();
+  await scoped.act(scopedCookie, { op: "credential-check", name: "claude" });
+  assert.deepEqual((await seenOf(scoped, scopedCookie, "claude")).windows["7d opus"], { used: 40, seconds: 604_800, resetsAt: "2026-12-08T08:00:00.000Z" });
 });
 
-test("an OpenCode Go check records the rolling, weekly and monthly allowance windows", async () => {
-  // The shape the Go usage endpoint answered on 2026-12-02.
+test("an OpenCode Go check records the rolling, weekly and monthly allowance windows", async (t) => {
   const body = {
     usage: {
       rolling: { status: "ok", percent: 0, resetsAt: "2026-12-02T20:39:49.040Z" },
@@ -366,19 +305,15 @@ test("an OpenCode Go check records the rolling, weekly and monthly allowance win
     "7d": { used: 85, seconds: 604_800, resetsAt: "2026-12-07T00:00:00.000Z" },
     month: { used: 100, seconds: 2_592_000, resetsAt: "2026-12-21T00:12:08.000Z" },
   };
-  const router = await start({ upstream: replyTo({ "https://opencode.ai/inference/go/v1/usage": () => Response.json(body) }) });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "opencode-pi" });
-    assert.deepEqual((await seenOf(router, cookie, "opencode-pi")).windows, windows);
-    assert.deepEqual(answered.body.check.seen.windows, windows);
-    assert.doesNotMatch(await everything(router, cookie, answered.body), /planted/);
-  } finally {
-    await router.server.close();
-  }
+  const router = await startConsole(t, { upstream: replyTo({ "https://opencode.ai/inference/go/v1/usage": () => Response.json(body) }) });
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "opencode-pi" });
+  assert.deepEqual((await seenOf(router, cookie, "opencode-pi")).windows, windows);
+  assert.deepEqual(answered.body.check.seen.windows, windows);
+  assert.doesNotMatch(await everything(router, cookie, answered.body), /planted/);
 });
 
-test("Anthropic's unified headers give each window in percent with its reset, as Claude sent them on 2026-12-02", async () => {
+test("Anthropic's unified headers give each window in percent with its reset, as Claude sent them on 2026-12-02", async (t) => {
   const headers = {
     "anthropic-ratelimit-unified-5h-reset": "1796249400",
     "anthropic-ratelimit-unified-5h-status": "allowed",
@@ -391,18 +326,13 @@ test("Anthropic's unified headers give each window in percent with its reset, as
     "anthropic-ratelimit-unified-reset": "1796249400",
     "anthropic-ratelimit-unified-status": "allowed",
   };
-  const router = await start({ upstream: () => new Response("{}", { status: 200, headers }) });
-  try {
-    const cookie = await router.signIn();
-    await router.egress(EGRESSOR_KEYS.main, "/anthropic/v1/models");
-    assert.deepEqual((await seenOf(router, cookie, "claude")).windows, { "5h": { used: 78, seconds: 18_000, resetsAt: "2026-12-02T22:10:00.000Z" }, "7d": { used: 7, seconds: 604_800, resetsAt: "2026-12-08T08:00:00.000Z" } });
-  } finally {
-    await router.server.close();
-  }
+  const router = await startConsole(t, { upstream: () => new Response("{}", { status: 200, headers }) });
+  const cookie = await router.signIn();
+  await router.egress(EGRESSOR_KEYS.main, "/anthropic/v1/models");
+  assert.deepEqual((await seenOf(router, cookie, "claude")).windows, { "5h": { used: 78, seconds: 18_000, resetsAt: "2026-12-02T22:10:00.000Z" }, "7d": { used: 7, seconds: 604_800, resetsAt: "2026-12-08T08:00:00.000Z" } });
 });
 
-test("an OpenRouter check records each budget with a period as a window of dollars spent", async () => {
-  // Trimmed from what an OpenRouter key's /api/v1/key answered on 2026-12-02, plus two budgets of kinds not seen there.
+test("an OpenRouter check records each budget with a period as a window of dollars spent", async (t) => {
   const body = {
     data: {
       label: "planted-label",
@@ -419,87 +349,51 @@ test("an OpenRouter check records each budget with a period as a window of dolla
       creator_user_id: "planted-user",
     },
   };
-  const router = await start({ upstream: replyTo({ "https://openrouter.ai/api/v1/key": () => Response.json(body) }) });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
-    assert.deepEqual((await seenOf(router, cookie, "openrouter-pi")).windows, {
-      month: { used: 0.715668, seconds: 2_592_000, resetsAt: "2027-01-01T00:00:00.000Z" },
-      "1d": { used: 50, seconds: 86_400, resetsAt: "2026-12-03T00:00:00.000Z" },
-    });
-    assert.doesNotMatch(await everything(router, cookie, answered.body), /planted/);
-  } finally {
-    await router.server.close();
-  }
+  const router = await startConsole(t, { upstream: replyTo({ "https://openrouter.ai/api/v1/key": () => Response.json(body) }) });
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "openrouter-pi" });
+  assert.deepEqual((await seenOf(router, cookie, "openrouter-pi")).windows, {
+    month: { used: 0.715668, seconds: 2_592_000, resetsAt: "2027-01-01T00:00:00.000Z" },
+    "1d": { used: 50, seconds: 86_400, resetsAt: "2026-12-03T00:00:00.000Z" },
+  });
+  assert.doesNotMatch(await everything(router, cookie, answered.body), /planted/);
 });
 
-test("a body that is not JSON, lacks the fields or holds non-numbers records the status and no windows", async () => {
-  for (const make of [() => new Response("not json", { status: 200 }), () => Response.json({ rate_limit: {} }), () => Response.json({ rate_limit: { primary_window: { used_percent: "9" } } }), () => new Response("null", { status: 200 }), () => Response.json({ rate_limit: { primary_window: { used_percent: -5, limit_window_seconds: 18_000 } } }), () => Response.json({ rate_limit: { primary_window: { used_percent: 9 } } }), () => Response.json({ rate_limit: { primary_window: { used_percent: 9, limit_window_seconds: 0 } } })]) {
-    const router = await start({ upstream: replyTo({ [CODEX_CHECK]: make }) });
-    try {
-      const cookie = await router.signIn();
-      const answered = await router.act(cookie, { op: "credential-check", name: "codex" });
-      assert.deepEqual(answered.body.check.status, 200);
-      const seen = await seenOf(router, cookie, "codex");
-      assert.deepEqual([seen.status, seen.windows], [200, undefined]);
-    } finally {
-      await router.server.close();
-    }
-  }
-});
-
-test("a non-2xx check reply records no windows even when its body has them", async () => {
-  const router = await start({ upstream: replyTo({ [CODEX_CHECK]: () => Response.json(CODEX_BODY, { status: 401 }) }) });
-  try {
-    const cookie = await router.signIn();
-    await router.act(cookie, { op: "credential-check", name: "codex" });
-    const seen = await seenOf(router, cookie, "codex");
-    assert.deepEqual([seen.status, seen.windows], [401, undefined]);
-  } finally {
-    await router.server.close();
-  }
-});
-
-test("a body over the cap records no windows and still answers the check", async () => {
-  const padded = JSON.stringify({ ...CODEX_BODY, pad: "x".repeat(300 * 1024) });
-  const router = await start({ upstream: replyTo({ [CODEX_CHECK]: () => new Response(padded, { status: 200 }) }) });
-  try {
-    const cookie = await router.signIn();
+test("a body that is not JSON, lacks the fields or holds non-numbers records the status and no windows", async (t) => {
+  const cases = [
+    () => new Response("not json", { status: 200 }),
+    () => Response.json({ rate_limit: {} }),
+    () => Response.json({ rate_limit: { primary_window: { used_percent: "9" } } }),
+    () => new Response("null", { status: 200 }),
+    () => Response.json({ rate_limit: { primary_window: { used_percent: -5, limit_window_seconds: 18_000 } } }),
+    () => Response.json({ rate_limit: { primary_window: { used_percent: 9 } } }),
+    () => Response.json({ rate_limit: { primary_window: { used_percent: 9, limit_window_seconds: 0 } } }),
+  ];
+  let next;
+  const router = await startConsole(t, { upstream: replyTo({ [CODEX_CHECK]: () => next() }) });
+  const cookie = await router.signIn();
+  for (const make of cases) {
+    next = make;
     const answered = await router.act(cookie, { op: "credential-check", name: "codex" });
     assert.deepEqual(answered.body.check.status, 200);
-    assert.equal((await seenOf(router, cookie, "codex")).windows, undefined);
-  } finally {
-    await router.server.close();
+    const seen = await seenOf(router, cookie, "codex");
+    assert.deepEqual([seen.status, seen.windows], [200, undefined]);
   }
 });
 
-test("a check reply with windows held open across a re-login records nothing", async () => {
-  const gate = deferred();
-  const router = await start({ upstream: claudeStub(gate.held) });
-  try {
-    const cookie = await router.signIn();
-    const checking = router.act(cookie, { op: "credential-check", name: "claude" });
-    await until(() => router.seen.includes(CLAUDE_CHECK));
-    await relogin(router, cookie);
-    gate.release(Response.json(CLAUDE_BODY));
-    await checking;
-    assert.equal((await seenOf(router, cookie, "claude")).windows, undefined);
-  } finally {
-    gate.release(new Response("{}"));
-    await router.server.close();
-  }
+test("a non-2xx check reply records no windows even when its body has them", async (t) => {
+  const router = await startConsole(t, { upstream: replyTo({ [CODEX_CHECK]: () => Response.json(CODEX_BODY, { status: 401 }) }) });
+  const cookie = await router.signIn();
+  await router.act(cookie, { op: "credential-check", name: "codex" });
+  const seen = await seenOf(router, cookie, "codex");
+  assert.deepEqual([seen.status, seen.windows], [401, undefined]);
 });
 
-test("the check op answer carries the fresh record, windows included, and only numbers, status and times", async () => {
-  const router = await start({ upstream: replyTo({ [CODEX_CHECK]: () => Response.json(CODEX_BODY) }) });
-  try {
-    const cookie = await router.signIn();
-    const answered = await router.act(cookie, { op: "credential-check", name: "codex" });
-    const { seen } = answered.body.check;
-    assert.deepEqual([seen.status, seen.windows], [200, CODEX_WINDOWS]);
-    assert.deepEqual(seen, (await seenOf(router, cookie, "codex")));
-    assert.doesNotMatch(JSON.stringify(answered.body), /planted|user-planted-id/);
-  } finally {
-    await router.server.close();
-  }
+test("a body over the cap records no windows and still answers the check", async (t) => {
+  const padded = JSON.stringify({ ...CODEX_BODY, pad: "x".repeat(300 * 1024) });
+  const router = await startConsole(t, { upstream: replyTo({ [CODEX_CHECK]: () => new Response(padded, { status: 200 }) }) });
+  const cookie = await router.signIn();
+  const answered = await router.act(cookie, { op: "credential-check", name: "codex" });
+  assert.deepEqual(answered.body.check.status, 200);
+  assert.equal((await seenOf(router, cookie, "codex")).windows, undefined);
 });

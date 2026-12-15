@@ -1,7 +1,7 @@
 import { OAuthUnavailable } from "./oauth.mjs";
 import { errorCode } from "./kit.mjs";
 
-export class CredentialMissing extends Error {
+class CredentialMissing extends Error {
   constructor(name) {
     super(`credential ${name} is missing`);
     this.code = "no-credential";

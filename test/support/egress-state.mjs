@@ -31,8 +31,8 @@ export function login(issuer, fields = {}) {
 }
 
 /**
- * A fixture state with five egressors, provider keys, and OAuth logins for supported services.
- * `edit(state)` changes it before it is returned.
+ * A state shaped like the host's: the five egressors and their grants, a key per OpenRouter and OpenCode Go
+ * credential, and a login each for Codex, Claude and Google. `edit(state)` changes it before it is returned.
  */
 export function fixtureState(edit = () => {}) {
   const state = {

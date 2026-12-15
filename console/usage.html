@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Usage · egress router</title>
+<link rel="stylesheet" href="/console/console.css">
+<style>
+  .pair { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 22px; align-items: start; }
+  @media (max-width: 1180px) { .pair { grid-template-columns: minmax(0, 1fr); } }
+  .tablecard { padding: 12px 16px 8px; overflow-x: auto; }
+  .tablecard h2 { margin-bottom: 6px; }
+  .tablecard table { font-size: var(--fs-sm); }
+  .tablecard th, .tablecard td { padding: 5px 8px; }
+  .tablecard tbody tr:last-child td { border-bottom: 0; }
+  .subs { padding: 14px 18px; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px 32px; }
+  .subs h2 { grid-column: 1 / -1; }
+  .sub { display: grid; gap: 6px; align-content: start; }
+  .sub .who { display: flex; gap: 10px; align-items: baseline; }
+  .sub .who a { color: var(--fg); text-decoration: none; font-weight: 650; }
+  .daily { padding: 14px 18px 10px; display: grid; gap: 10px; }
+  .dhead { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+  .readout { font-variant-numeric: tabular-nums; }
+  .lane { display: grid; grid-template-columns: 56px minmax(0, 1fr) 150px; gap: 12px; align-items: center; }
+  .lane .key { display: grid; gap: 6px; }
+  .lane .key .eyebrow { display: flex; gap: 6px; align-items: center; }
+  .swatch { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+  .swatch.credit { background: var(--accent); }
+  .swatch.byok { background: var(--grant); }
+  .lane .top { text-align: right; font-variant-numeric: tabular-nums; }
+  .area { position: relative; height: 64px; }
+  .area svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  .area .fill { opacity: 0.4; }
+  .area .edge { fill: none; stroke-width: 1.25; }
+  .area .fill.credit { fill: var(--accent); }
+  .area .fill.byok { fill: var(--grant); }
+  .area .edge.credit { stroke: var(--accent); }
+  .area .edge.byok { stroke: var(--grant); }
+  .area .cursor { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--fg-dim); pointer-events: none; }
+  .axis { display: flex; justify-content: space-between; padding: 0 162px 0 68px; font-size: var(--fs-xs); color: var(--fg-faint); font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<main id="content" class="page"></main>
+<script src="/console/snapshot.js"></script>
+<script src="/console/console.js"></script>
+<script>
+"use strict";
+mountChrome("usage", "Usage");
+
+const WINDOWS = { "1d": 1, "7d": 7, "30d": 30 };
+let windowKey = sessionStorage.getItem("egress-window") ?? "7d";
+
+/* ---- figures and attention ---- */
+function figures() {
+  const t = usageOver(WINDOWS[windowKey]);
+  return `<div class="figures">
+    <div class="card figure"><span class="eyebrow">Credit spend</span><span class="v" data-figure="credit">${fmt.usd(t.credit)}</span>${t.byok > 0 ? `<span class="aside" data-figure="byok">+ ${fmt.usd(t.byok)} on your own keys (BYOK)</span>` : ""}</div>
+    <div class="card figure"><span class="eyebrow">Cache hit</span><span class="v" data-figure="cache">${fmt.pct(t.cached, t.input)}</span><span class="aside">cached ÷ input tokens</span></div>
+    ${attention()}
+  </div>`;
+}
+
+/** Credentials that cannot serve or may not, beside the figures. The quota gauges below say the quota part, so the reading leaves it out. */
+function attention() {
+  const items = S.credentials.flatMap((c) => {
+    const { tone, text } = health(c, WITHOUT_QUOTA);
+    if (tone !== "danger" && tone !== "warn") return [];
+    const used = Model.grantsUsing(c.name);
+    const who = used.length ? `${used.map((g) => g.egressor).join(", ")} on ${[...new Set(used.map((g) => g.issuer))].join(", ")}` : "no grant uses it";
+    return [`<a href="credentials.html#c-${esc(c.name)}" data-tone="${tone}"><span class="dot"></span><b class="mono">${esc(c.name)}</b><span>${esc(text)}</span><span class="what">· ${esc(who)}</span></a>`];
+  });
+  return items.length ? `<section class="card attention" aria-label="Needs attention"><span class="eyebrow">Needs attention</span>${items.join("")}</section>` : "";
+}
+
+/* ---- quota ---- */
+/** Credentials that report quota and at least one grant uses. Unused credentials stay off this card. Opening the page checks each, to refresh its windows. */
+const QUOTA = S.credentials.filter((c) => c.kind !== null && S.quotaIssuers.includes(c.issuer) && Model.grantsUsing(c.name).length);
+function subscriptions() {
+  if (!QUOTA.length) return "";
+  return `<section class="card subs" aria-labelledby="subs-h"><h2 id="subs-h" class="eyebrow">Quota</h2>${QUOTA.map((c) => {
+    const users = [...new Set(Model.grantsUsing(c.name).map((g) => g.egressor))];
+    return `<div class="sub" data-sub="${esc(c.name)}"><div class="who"><a class="mono" href="credentials.html#c-${esc(c.name)}">${esc(c.name)}</a><span class="faint small">${esc(users.join(", "))}</span></div><div data-quota>${quota(c)}</div></div>`;
+  }).join("")}</section>`;
+}
+
+async function refreshSubscriptions() {
+  for (const c of QUOTA) {
+    try {
+      const { check } = await api("credential-check", { name: c.name });
+      if (check.status === undefined) continue;
+      Object.assign(c, { status: "present", seen: check.seen });
+    } catch {
+      continue;
+    }
+    const cell = $(`[data-sub="${CSS.escape(c.name)}"] [data-quota]`);
+    if (cell) cell.innerHTML = quota(c);
+  }
+}
+
+/* ---- spend by hour ---- */
+const pad2 = (n) => String(n).padStart(2, "0");
+const hourName = (h) => `${h.day} ${pad2(h.hour)}:00`;
+
+/** An area under `values` and its top edge across the whole width, one point per hour, 0 at the bottom of the chart and `top` at the top. */
+function areaPaths(values, top, tone) {
+  const last = Math.max(values.length - 1, 1);
+  const points = values.map((v, i) => `${i} ${(100 - (v / top) * 100).toFixed(2)}`);
+  return `<path class="fill ${tone}" d="M0 100 L${points.join(" L")} L${last} 100 Z"/><path class="edge ${tone}" d="M${points.join(" L")}" vector-effect="non-scaling-stroke"/>`;
+}
+
+/**
+ * Spend per hour over the window as one stacked area across the panel width, credit under BYOK (1d is 24 points, 7d 168, 30d 720).
+ * Pointing at the chart reads one hour's dollars off in the heading row.
+ */
+function hourly() {
+  const hours = WINDOWS[windowKey] * 24;
+  const spend = hourlySpend(hours);
+  const total = spend.map((h) => h.credit + h.byok);
+  const top = Math.max(...total);
+  if (top === 0) return "";
+  const chart = `<div class="lane" data-stack><span class="key"><span class="eyebrow"><i class="swatch credit"></i>Credit</span><span class="eyebrow"><i class="swatch byok"></i>BYOK</span></span><div class="area" role="img" aria-label="${esc(`Credit and BYOK spend per hour over ${WINDOWS[windowKey]} days, largest ${fmt.usd(top)} an hour`)}"><svg viewBox="0 0 ${Math.max(hours - 1, 1)} 100" preserveAspectRatio="none">${areaPaths(total, top, "byok")}${areaPaths(spend.map((h) => h.credit), top, "credit")}</svg><i class="cursor" hidden></i></div><span class="top small faint">largest ${fmt.usd(top)} an hour</span></div>
+    <div class="axis"><span>${esc(hourName(spend[0]))}</span><span>${esc(hourName(spend.at(-1)))}</span></div>`;
+  return `<section class="card daily" aria-labelledby="daily-h"><div class="dhead"><h2 id="daily-h" class="eyebrow">Spend by hour</h2><span class="readout small faint" data-readout aria-live="polite"></span></div>${chart}</section>`;
+}
+
+/** Wires the hover readout: the hour under the pointer, with its credit and BYOK dollars, and a cursor line on each lane. */
+function hoverHours() {
+  const section = $(".daily");
+  if (!section) return;
+  const spend = hourlySpend(WINDOWS[windowKey] * 24);
+  const readout = $("[data-readout]", section);
+  const cursors = $$(".cursor", section);
+  const clear = () => { readout.textContent = ""; cursors.forEach((c) => { c.hidden = true; }); };
+  for (const area of $$(".area", section)) {
+    area.addEventListener("pointermove", (event) => {
+      const box = area.getBoundingClientRect();
+      const at = Math.min(Math.max((event.clientX - box.left) / box.width, 0), 1);
+      const i = Math.round(at * (spend.length - 1));
+      const h = spend[i];
+      readout.textContent = `${hourName(h)} · Credit ${fmt.usd(h.credit)} · BYOK ${fmt.usd(h.byok)}`;
+      cursors.forEach((c) => { c.hidden = false; c.style.left = `${(i / Math.max(spend.length - 1, 1)) * 100}%`; });
+    });
+    area.addEventListener("pointerleave", clear);
+  }
+}
+
+/* ---- tables ---- */
+const dash = '<span class="faint">—</span>';
+const spendCell = (col, n) => `<td class="r" data-col="${col}" data-v="${n}">${n > 0 ? fmt.usd(n) : dash}</td>`;
+const cacheCell = (row) => `<td class="r" data-col="cache" data-v="${row.input ? row.cached / row.input : -1}">${row.input ? fmt.pct(row.cached, row.input) : dash}</td>`;
+const numeric = { cls: "r", first: "desc" };
+
+function egressorTable() {
+  const rows = egressorBreakdown(WINDOWS[windowKey]);
+  if (!rows.length) return "";
+  return `<section class="card tablecard" aria-labelledby="egressors-h"><h2 id="egressors-h" class="eyebrow">By egressor</h2>
+    <table class="by-egressor"><thead><tr>${sortHead("name", "Egressor")}${sortHead("credit", "Credit", numeric)}${sortHead("byok", "BYOK", numeric)}${sortHead("cache", "Cache", numeric)}</tr></thead><tbody>
+    ${rows.map((row) => `<tr data-row data-egressor="${esc(row.egressor)}"><td class="mono" data-col="name" data-v="${esc(row.egressor)}">${esc(row.egressor)}</td>${spendCell("credit", row.credit)}${spendCell("byok", row.byok)}${cacheCell(row)}</tr>`).join("")}
+    </tbody></table></section>`;
+}
+
+function modelTable() {
+  const rows = modelBreakdown(WINDOWS[windowKey]);
+  if (!rows.length) return "";
+  return `<section class="card tablecard" aria-labelledby="models-h"><h2 id="models-h" class="eyebrow">By model</h2>
+    <table class="by-model"><thead><tr>${sortHead("model", "Model")}${sortHead("upstream", "Upstream")}${sortHead("credit", "Credit", numeric)}${sortHead("byok", "BYOK", numeric)}${sortHead("cache", "Cache", numeric)}</tr></thead><tbody>
+    ${rows.map((row) => `<tr data-row><td class="mono" data-col="model" data-v="${esc(row.model)}">${esc(row.model)}</td><td class="mono" data-col="upstream" data-v="${esc(row.upstream)}">${esc(row.upstream)}</td>${spendCell("credit", row.credit)}${spendCell("byok", row.byok)}${cacheCell(row)}</tr>`).join("")}
+    </tbody></table></section>`;
+}
+
+/* ---- page ---- */
+function render() {
+  $("#content").innerHTML = `
+    <div class="head"><h1 class="grow">Usage</h1><div class="seg" role="group" aria-label="Window">${Object.keys(WINDOWS).map((k) => `<button type="button" data-window="${k}" aria-pressed="${k === windowKey}">${k}</button>`).join("")}</div></div>
+    ${figures()}
+    ${subscriptions()}
+    ${hourly()}
+    <div class="pair">${egressorTable()}${modelTable()}</div>`;
+  hoverHours();
+  $$("[data-window]").forEach((b) => b.addEventListener("click", () => { windowKey = b.dataset.window; sessionStorage.setItem("egress-window", windowKey); render(); }));
+  for (const [selector, key] of [[".by-egressor", "egress-sort-egressor"], [".by-model", "egress-sort-model"]]) {
+    const table = $(selector);
+    if (table) sortable(table.parentElement, key);
+  }
+}
+render();
+refreshSubscriptions();
+</script>
+</body>
+</html>

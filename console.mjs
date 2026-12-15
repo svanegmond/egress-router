@@ -8,7 +8,7 @@ import { snapshot } from "./snapshot.mjs";
 
 const MAX_BODY = 1_000_000;
 const PAGES = new URL("./console/", import.meta.url);
-const HOME = "access.html";
+const HOME = "usage.html";
 const LOGIN = "login.html";
 const SNAPSHOT = "snapshot.js";
 const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
@@ -52,13 +52,13 @@ async function loadPages() {
  * listener hands it every URL starting with `/console`, and it never touches egressor auth or the request counters.
  * Pages and `POST /console/api` need the cookie, except the login page, its two assets and the `password` and `login` ops.
  */
-export async function createConsole({ store, oauth, values, usage, log, fetch, publicOrigin, logins: loginOptions }) {
+export async function createConsole({ store, oauth, values, usage, inspector, log, fetch, publicOrigin, logins: loginOptions }) {
   const pages = await loadPages();
   const passwords = createPasswords(store.dir);
   const versions = openGrantVersions(store.dir);
   const check = createCheck({ store, values, usage, fetch });
   const logins = createLogins({ store, oauth, usage, check, fetch, log, publicOrigin, now: loginOptions?.now, ttlMs: loginOptions?.ttlMs, sleeper: loginOptions?.sleeper });
-  const ctx = { store, oauth, usage, check, logins, versions, passwords, log };
+  const ctx = { store, oauth, usage, inspector, check, logins, versions, passwords, log };
   let queue = Promise.resolve();
   const oneAtATime = (job) => {
     const run = queue.then(job);
@@ -91,7 +91,7 @@ export async function createConsole({ store, oauth, values, usage, log, fetch, p
       if (after) body.check = await after();
       writeJson(res, 200, body, headers);
     } catch (error) {
-      if (error instanceof Refusal) return writeJson(res, error.status, { error: error.message });
+      if (error instanceof Refusal) return writeJson(res, error.status, { ...error.body, error: error.message });
       log(JSON.stringify({ ts: new Date().toISOString(), event: "console-error", op: args.op, error: error?.code ?? "error" }));
       writeJson(res, 500, { error: "internal error" });
     }
@@ -99,7 +99,11 @@ export async function createConsole({ store, oauth, values, usage, log, fetch, p
 
   async function snapshotScript() {
     const files = await versions.list();
-    const view = { ...snapshot(store.get(), { usage, oauth }), versions: await Promise.all(files.map(async (file) => ({ file, grants: await versions.read(file) }))) };
+    const view = {
+      ...snapshot(store.get(), { usage, oauth }),
+      inspector: inspector ? { limit: inspector.limit(), maxLimit: inspector.maxLimit, count: inspector.count() } : { limit: 0, maxLimit: 500, count: 0 },
+      versions: await Promise.all(files.map(async (file) => ({ file, grants: await versions.read(file) }))),
+    };
     return `window.SNAPSHOT=${JSON.stringify(view)};\n`;
   }
 

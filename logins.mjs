@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { GOOGLE_SCOPES, OAUTH_ISSUERS, jwtAccountId } from "./oauth.mjs";
+import { GOOGLE_SCOPES, jwtAccountId } from "./oauth.mjs";
 import { validate } from "./state.mjs";
 
 const TTL_MS = 15 * 60_000;
@@ -72,10 +72,11 @@ async function post(ctx, label, url, { type, body }) {
 }
 
 /** A token endpoint's answer to an authorization code, checked to hold a full rotating login. */
-async function exchange(ctx, label, url, request) {
+async function exchange(ctx, label, url, request, noRefreshMessage) {
   const { ok, status, data } = await post(ctx, label, url, request);
   if (!ok) throw new LoginError(`${label} rejected the login (${status})`);
-  if (!data?.access_token || !data.refresh_token || typeof data.expires_in !== "number") throw new LoginError(`${label} answered without a full login`);
+  if (!data?.access_token || typeof data.expires_in !== "number") throw new LoginError(`${label} answered without a full login`);
+  if (!data.refresh_token) throw new LoginError(noRefreshMessage ?? `${label} answered without a full login`);
   return data;
 }
 
@@ -177,7 +178,6 @@ const FLOWS = {
     mode: "callback",
     async begin(ctx) {
       const client = ctx.store.get().googleClient;
-      if (!client) throw new LoginError("Configure the Google OAuth client first");
       const redirectUri = googleRedirectUri(ctx.publicOrigin);
       const state = base64url(randomBytes(16));
       const params = new URLSearchParams({
@@ -194,16 +194,19 @@ const FLOWS = {
     async exchange(ctx, entry, code) {
       const client = ctx.store.get().googleClient;
       if (!client) throw new LoginError("Configure the Google OAuth client first");
-      const { ok, status, data } = await post(ctx, "Google", GOOGLE.tokenUrl, form({
-        grant_type: "authorization_code",
-        code,
-        client_id: client.clientId,
-        client_secret: client.clientSecret,
-        redirect_uri: entry.redirectUri,
-      }));
-      if (!ok) throw new LoginError(`Google rejected the login (${status})`);
-      if (!data?.access_token || typeof data.expires_in !== "number") throw new LoginError("Google answered without a full login");
-      if (!data.refresh_token) throw new LoginError("Google sent no refresh token; revoke the app at myaccount.google.com/permissions and log in again");
+      const data = await exchange(
+        ctx,
+        "Google",
+        GOOGLE.tokenUrl,
+        form({
+          grant_type: "authorization_code",
+          code,
+          client_id: client.clientId,
+          client_secret: client.clientSecret,
+          redirect_uri: entry.redirectUri,
+        }),
+        "Google sent no refresh token; revoke the app at myaccount.google.com/permissions and log in again",
+      );
       const granted = String(data.scope ?? "").split(" ");
       const missing = GOOGLE_SCOPES.filter((scope) => !granted.includes(scope));
       if (missing.length > 0) throw new LoginError(`the consent did not grant: ${missing.join(", ")}`);
@@ -245,6 +248,10 @@ export function createLogins({ store, oauth, usage, check, publicOrigin, fetch =
     return pending.get(id);
   }
 
+  const sweep = () => {
+    for (const id of [...pending.keys()]) live(id);
+  };
+
   async function commit(entry, login) {
     let code;
     try {
@@ -273,9 +280,9 @@ export function createLogins({ store, oauth, usage, check, publicOrigin, fetch =
     }
   }
 
-  async function exchangeAndCommit(entry, flow, code) {
+  async function finishAttempt(entry, run) {
     try {
-      await commit(entry, await flow.exchange(ctx, entry, code));
+      await run();
     } catch (error) {
       record(entry, "failed");
       throw error;
@@ -285,7 +292,7 @@ export function createLogins({ store, oauth, usage, check, publicOrigin, fetch =
 
   return {
     async start(args) {
-      for (const id of [...pending.keys()]) live(id);
+      sweep();
       const { name, issuer } = args;
       if (!Object.hasOwn(FLOWS, issuer)) throw new LoginError(`issuer ${issuer}: no OAuth login for it`);
       if (issuer === "google" && !store.get().googleClient) throw new LoginError("Configure the Google OAuth client first");
@@ -311,25 +318,21 @@ export function createLogins({ store, oauth, usage, check, publicOrigin, fetch =
       const flow = FLOWS[entry.issuer];
       const code = flow.code(entry, pasted);
       pending.delete(id);
-      await exchangeAndCommit(entry, flow, code);
+      await finishAttempt(entry, async () => commit(entry, await flow.exchange(ctx, entry, code)));
       return () => check(entry.name);
     },
 
     async callback(state, code, providerError) {
-      for (const id of [...pending.keys()]) live(id);
+      sweep();
       const matches = [...pending].filter(([, entry]) => entry.mode === "callback" && entry.state === state);
       if (matches.length !== 1) throw new LoginError("that login has expired or was already used; start again");
       const [id, entry] = matches[0];
       pending.delete(id);
-      if (providerError) {
-        record(entry, "failed");
-        throw new LoginError("Google refused the consent");
-      }
-      if (typeof code !== "string" || code === "") {
-        record(entry, "failed");
-        throw new LoginError("Google returned no authorization code");
-      }
-      await exchangeAndCommit(entry, FLOWS.google, code);
+      await finishAttempt(entry, async () => {
+        if (providerError) throw new LoginError("Google refused the consent");
+        if (typeof code !== "string" || code === "") throw new LoginError("Google returned no authorization code");
+        await commit(entry, await FLOWS.google.exchange(ctx, entry, code));
+      });
       await check(entry.name);
       return entry.name;
     },

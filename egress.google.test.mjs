@@ -2,35 +2,37 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { UPSTREAMS } from "./upstreams.mjs";
-import { listen } from "./server.mjs";
-import { createUsage } from "./usage.mjs";
-import { GOOGLE_CLIENT as CLIENT, EGRESSOR_KEYS, fixtureStore, login } from "./test/support/egress-state.mjs";
+import { startRouter } from "./test/support/egress-helpers.mjs";
+import { GOOGLE_CLIENT as CLIENT, EGRESSOR_KEYS, login } from "./test/support/egress-state.mjs";
 
-const ACCESS = "ya29.test-google-access";
+const ACCESS = "ya29.live-google-access";
+const ID = "abc123_-X";
+const GOOGLE_ORIGINS = {
+  gmail: "https://gmail.googleapis.com",
+  drive: "https://www.googleapis.com",
+  docs: "https://docs.googleapis.com",
+  sheets: "https://sheets.googleapis.com",
+  calendar: "https://www.googleapis.com",
+};
+const ALLOWED_ORIGINS = new Set(Object.values(GOOGLE_ORIGINS));
 
-/** A router whose work Google login is `work` (fields over a fresh login) and whose Google token endpoint is `upstream`. */
-async function harness({ work = { access: ACCESS }, edit = () => {}, upstream } = {}) {
-  const { store, file } = await fixtureStore((state) => {
-    state.credentials["google-work"] = login("google", { refresh: "g-refresh", ...work });
-    edit(state);
-  });
+function googleRouter(t, { work = { access: ACCESS }, edit = () => {}, upstream } = {}) {
   const seen = [];
-  const fetchImpl = async (url, init) => {
-    if (String(url).startsWith("https://oauth2.googleapis.com/")) return upstream(url, init);
-    seen.push({ url: String(url), method: init.method, headers: init.headers });
-    return new Response("{}", { status: 200 });
-  };
-  const server = await listen(store, { usage: createUsage(), port: 0, host: "127.0.0.1", log: () => {}, fetch: fetchImpl });
-  const call = (egressor, method, path, headers = {}) =>
-    fetch(`http://127.0.0.1:${server.port}${path}`, {
-      method,
-      headers: { authorization: `Bearer ${EGRESSOR_KEYS[egressor]}`, ...headers },
-      body: method === "GET" ? undefined : "{}",
-    });
-  return { call, seen, file, close: () => server.close() };
+  return startRouter(t, {
+    edit: (state) => {
+      state.credentials["google-work"] = login("google", { refresh: "g-refresh", ...work });
+      edit(state);
+    },
+    fetch: async (url, init = {}) => {
+      const target = String(url);
+      if (target === "https://oauth2.googleapis.com/token") return upstream(target, init);
+      if (!ALLOWED_ORIGINS.has(new URL(target).origin)) return new Response("Not Found", { status: 404 });
+      seen.push({ url: target, method: init.method, headers: init.headers });
+      return new Response("{}", { status: 200 });
+    },
+  }).then((r) => ({ ...r, seen }));
 }
 
-const ID = "abc123_-X";
 const ALLOWED = {
   gmail: [
     ["GET", "gmail/v1/users/me/labels"],
@@ -75,27 +77,25 @@ const ALLOWED = {
   ],
 };
 
-test("each Google upstream lets work through its granted permissions' methods and paths and nothing else", async () => {
-  const h = await harness();
-  try {
-    for (const [api, shapes] of Object.entries(ALLOWED)) {
-      for (const [method, path] of shapes) {
-        const response = await h.call("work", method, `/google-${api}/${path}`);
-        assert.equal(response.status, 200, `${api} ${method} ${path}`);
-        const sent = h.seen.at(-1);
-        assert.ok(sent.url.endsWith(`/${path}`), `${api} ${method} ${path} sent to ${sent.url}`);
-        assert.equal(sent.headers.authorization, `Bearer ${ACCESS}`);
-      }
+test("each Google upstream lets work through its granted permissions' methods and paths and drops work's bearer", async (t) => {
+  const r = await googleRouter(t, { upstream: () => assert.fail("no refresh while the token is fresh") });
+  for (const [api, shapes] of Object.entries(ALLOWED)) {
+    for (const [method, path] of shapes) {
+      const response = await r.call("work", method, `/google-${api}/${path}`, method === "GET" ? undefined : "{}");
+      assert.equal(response.status, 200, `${api} ${method} ${path}`);
+      const sent = r.seen.at(-1);
+      assert.equal(sent.method, method);
+      assert.equal(sent.url, `${GOOGLE_ORIGINS[api]}/${path}`, `${api} ${method} ${path} sent to ${sent.url}`);
+      assert.equal(sent.headers.authorization, `Bearer ${ACCESS}`);
     }
-  } finally {
-    await h.close();
   }
+  assert.equal(JSON.stringify(r.seen).includes(EGRESSOR_KEYS.work), false);
 });
 
-test("permanent delete, mail send, loud or ownership-changing shares and other accounts are denied for work", async () => {
-  const h = await harness();
+test("permanent delete, mail send, loud or ownership-changing shares and other accounts are denied for work", async (t) => {
+  const r = await googleRouter(t);
   const denied = async (api, method, path) => {
-    const response = await h.call("work", method, `/google-${api}/${path}`);
+    const response = await r.call("work", method, `/google-${api}/${path}`, method === "GET" ? undefined : "{}");
     assert.equal(response.status, 403, `${api} ${method} ${path} must be denied`);
   };
   await denied("drive", "DELETE", `drive/v3/files/${ID}`);
@@ -128,54 +128,31 @@ test("permanent delete, mail send, loud or ownership-changing shares and other a
   await denied("calendar", "DELETE", `calendar/v3/calendars/${ID}/events/${ID}`);
   await denied("calendar", "POST", `calendar/v3/calendars/${ID}/events/${ID}/move`);
   await denied("calendar", "POST", "calendar/v3/calendars");
-  assert.equal((await h.call("work", "GET", "/google-gmail/gmail/v1/users/me/messages/..%2Fx")).status, 400);
-  assert.equal(h.seen.length, 0, "nothing refused reached the upstream");
-  await h.close();
+  assert.equal((await r.call("work", "GET", "/google-gmail/gmail/v1/users/me/messages/..%2Fx")).status, 400);
+  assert.equal(r.seen.length, 0, "nothing refused reached the upstream");
 });
 
-test("work reaches Gmail, sends the stored Google token, and drops the egressor's own authorization", async () => {
-  const h = await harness({ upstream: () => assert.fail("no refresh while the token is fresh") });
-  try {
-    const res = await h.call("work", "GET", "/google-gmail/gmail/v1/users/me/messages?q=is%3Aunread");
-    assert.equal(res.status, 200);
-    assert.equal(h.seen[0].url, "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is%3Aunread");
-    assert.equal(h.seen[0].headers.authorization, `Bearer ${ACCESS}`);
-    assert.equal(JSON.stringify(h.seen).includes(EGRESSOR_KEYS.work), false);
-    const draft = await h.call("work", "POST", "/google-gmail/gmail/v1/users/me/drafts");
-    assert.equal(draft.status, 200);
-    assert.equal(h.seen[1].url, "https://gmail.googleapis.com/gmail/v1/users/me/drafts");
-    const send = await h.call("work", "POST", "/google-gmail/gmail/v1/users/me/messages/send");
-    assert.equal(send.status, 403);
-    assert.equal(h.seen.length, 2);
-  } finally {
-    await h.close();
+test("only work holds Google; every other egressor and every denied call is refused before Google sees it", async (t) => {
+  const r = await googleRouter(t, { upstream: () => assert.fail("no refresh") });
+  assert.equal((await r.call("work", "GET", `/google-drive/drive/v3/files/${ID}`)).status, 200);
+  assert.equal(r.seen.length, 1);
+  assert.equal((await r.call("work", "DELETE", `/google-drive/drive/v3/files/${ID}`)).status, 403);
+  for (const egressor of ["steve", "unlimiter", "main", "pi"]) {
+    assert.equal((await r.call(egressor, "GET", "/google-gmail/gmail/v1/users/me/messages")).status, 403);
+    assert.equal((await r.call(egressor, "POST", "/google-gmail/gmail/v1/users/me/messages/send", "{}")).status, 403);
   }
-});
-
-test("only work holds Google; every other egressor and every denied call is refused before Google sees it", async () => {
-  const h = await harness({ upstream: () => assert.fail("no refresh") });
-  try {
-    assert.equal((await h.call("work", "GET", `/google-drive/drive/v3/files/${ID}`)).status, 200);
-    assert.equal(h.seen.length, 1);
-    assert.equal((await h.call("work", "DELETE", `/google-drive/drive/v3/files/${ID}`)).status, 403);
-    for (const egressor of ["steve", "unlimiter", "main", "pi"]) {
-      assert.equal((await h.call(egressor, "GET", "/google-gmail/gmail/v1/users/me/messages")).status, 403);
-      assert.equal((await h.call(egressor, "POST", "/google-gmail/gmail/v1/users/me/messages/send")).status, 403);
-    }
-    for (const upstream of UPSTREAMS.filter((entry) => entry.issuer === "google")) {
-      assert.equal((await h.call("pi", "GET", `${upstream.prefix}/x`)).status, 403, upstream.id);
-    }
-    assert.equal(h.seen.length, 1);
-  } finally {
-    await h.close();
+  for (const upstream of UPSTREAMS.filter((entry) => entry.issuer === "google")) {
+    assert.equal((await r.call("pi", "GET", `${upstream.prefix}/x`)).status, 403, upstream.id);
   }
+  assert.equal(r.seen.length, 1);
 });
 
-test("an expired access token is refreshed with the client secret, the refresh token is kept, and no secret reaches the egressor", async () => {
+test("an expired access token is refreshed with the client secret, the refresh token is kept, and no secret reaches the egressor", async (t) => {
   let refreshes = 0;
-  const h = await harness({
+  const r = await googleRouter(t, {
     work: { access: "stale", expires: 0 },
-    upstream: async (_url, init) => {
+    upstream: async (url, init) => {
+      assert.equal(url, "https://oauth2.googleapis.com/token");
       refreshes += 1;
       const body = new URLSearchParams(init.body);
       assert.equal(body.get("grant_type"), "refresh_token");
@@ -185,52 +162,44 @@ test("an expired access token is refreshed with the client secret, the refresh t
       return Response.json({ access_token: "ya29.new", expires_in: 3600 });
     },
   });
-  try {
-    const first = await h.call("work", "GET", "/google-sheets/v4/spreadsheets/" + ID);
-    assert.equal(first.status, 200);
-    assert.equal(h.seen[0].headers.authorization, "Bearer ya29.new");
-    await h.call("work", "GET", "/google-docs/v1/documents/" + ID);
-    assert.equal(refreshes, 1);
-    const stored = JSON.parse(await readFile(h.file, "utf8"));
-    assert.equal(stored.credentials["google-work"].refresh, "g-refresh");
-    assert.equal(stored.credentials["google-work"].access, "ya29.new");
-    assert.equal(stored.googleClient.clientSecret, CLIENT.clientSecret);
-    assert.equal(stored.credentials.claude.access, "anthropic-access-token", "other credentials are kept");
-    assert.equal((await first.text()).includes(CLIENT.clientSecret), false);
-  } finally {
-    await h.close();
-  }
+  const first = await r.call("work", "GET", `/google-sheets/v4/spreadsheets/${ID}`);
+  assert.equal(first.status, 200);
+  assert.equal(r.seen[0].url, `https://sheets.googleapis.com/v4/spreadsheets/${ID}`);
+  assert.equal(r.seen[0].headers.authorization, "Bearer ya29.new");
+  const second = await r.call("work", "GET", `/google-docs/v1/documents/${ID}`);
+  assert.equal(second.status, 200);
+  assert.equal(r.seen[1].url, `https://docs.googleapis.com/v1/documents/${ID}`);
+  assert.equal(r.seen[1].headers.authorization, "Bearer ya29.new");
+  assert.equal(refreshes, 1);
+  const stored = JSON.parse(await readFile(r.file, "utf8"));
+  assert.equal(stored.credentials["google-work"].refresh, "g-refresh");
+  assert.equal(stored.credentials["google-work"].access, "ya29.new");
+  assert.equal(stored.googleClient.clientSecret, CLIENT.clientSecret);
+  assert.equal(stored.credentials.claude.access, "anthropic-access-token", "other credentials are kept");
+  assert.equal((await first.text()).includes(CLIENT.clientSecret), false);
 });
 
-test("a revoked or missing Google login answers 503 with no fallback and no Google call", async () => {
+test("a revoked or missing Google login answers 503 with no fallback and no Google call", async (t) => {
   const cases = [
-    { work: { access: "a", expires: 0 }, upstream: async () => new Response("{}", { status: 400 }) },
+    { work: { access: "a", expires: 0 }, upstream: async (url) => { assert.equal(url, "https://oauth2.googleapis.com/token"); return new Response("{}", { status: 400 }); } },
     { edit: (state) => { delete state.credentials["google-work"]; }, upstream: () => assert.fail("no login, no refresh") },
   ];
   for (const options of cases) {
-    const h = await harness(options);
-    try {
-      assert.equal((await h.call("work", "GET", "/google-gmail/gmail/v1/users/me/labels")).status, 503);
-      assert.equal(h.seen.length, 0);
-    } finally {
-      await h.close();
-    }
+    const r = await googleRouter(t, options);
+    assert.equal((await r.call("work", "GET", "/google-gmail/gmail/v1/users/me/labels")).status, 503);
+    assert.equal(r.seen.length, 0);
   }
 });
 
-test("each grant sends the Google login it names", async () => {
-  const h = await harness({
+test("each grant sends the Google login it names", async (t) => {
+  const r = await googleRouter(t, {
     upstream: () => assert.fail("no refresh"),
     edit: (state) => {
       state.credentials["google-other"] = login("google", { access: "other-token" });
       state.grants.steve.google = { credential: "google-other", upstreams: { "google-docs": ["read"] } };
     },
   });
-  try {
-    assert.equal((await h.call("work", "GET", `/google-docs/v1/documents/${ID}`)).status, 200);
-    assert.equal((await h.call("steve", "GET", `/google-docs/v1/documents/${ID}`)).status, 200);
-    assert.deepEqual(h.seen.map((call) => call.headers.authorization), [`Bearer ${ACCESS}`, "Bearer other-token"]);
-  } finally {
-    await h.close();
-  }
+  assert.equal((await r.call("work", "GET", `/google-docs/v1/documents/${ID}`)).status, 200);
+  assert.equal((await r.call("steve", "GET", `/google-docs/v1/documents/${ID}`)).status, 200);
+  assert.deepEqual(r.seen.map((call) => call.headers.authorization), [`Bearer ${ACCESS}`, "Bearer other-token"]);
 });

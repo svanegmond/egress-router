@@ -69,6 +69,7 @@ p { margin: 0; }
 .nav a:hover { color: var(--fg); }
 .nav a[aria-current="page"] { color: var(--fg); border-bottom-color: var(--accent); }
 .nav .alert-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+.nav .rec-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
 .page { padding: 24px 28px 96px; display: grid; gap: 22px; }
 .page > * { min-width: 0; }
 .head { display: flex; align-items: center; gap: 16px; }
@@ -108,6 +109,13 @@ table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.07em; color: var(--fg-dim); font-weight: 650; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 td { padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+/* a column header that sorts: a button that reads as the header, with the direction beside it once chosen */
+th .sort { all: unset; display: inline-flex; align-items: baseline; gap: 5px; line-height: inherit; cursor: pointer; font: inherit; text-transform: inherit; letter-spacing: inherit; color: inherit; }
+th .sort:hover, th[aria-sort="ascending"] .sort, th[aria-sort="descending"] .sort { color: var(--fg); }
+th .sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+th .arrow { font-size: 9px; min-width: 9px; }
+th.r .sort { flex-direction: row-reverse; }
 
 /* ---- figures ---- */
 .figures { display: flex; flex-wrap: wrap; gap: 14px; }

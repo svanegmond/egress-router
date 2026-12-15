@@ -33,6 +33,7 @@ export function snapshot(state, { usage, oauth }) {
     ],
     grants: structuredClone(state.grants),
     today: usage.today(),
+    hour: usage.hour(),
     usage: usage.rows(),
   };
 }

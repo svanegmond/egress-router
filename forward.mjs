@@ -1,4 +1,4 @@
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 
 const HOP = new Set([
   "connection",
@@ -22,9 +22,9 @@ function headerValue(value) {
   return undefined;
 }
 
-function connectionNames(headers) {
+function connectionNames(connection) {
   const extra = new Set();
-  for (const name of String(headers.connection ?? "").split(",")) {
+  for (const name of String(connection ?? "").split(",")) {
     const trimmed = name.trim().toLowerCase();
     if (trimmed) extra.add(trimmed);
   }
@@ -32,7 +32,7 @@ function connectionNames(headers) {
 }
 
 function forwardHeaders(headers, host, credentialHeaders) {
-  const named = connectionNames(headers);
+  const named = connectionNames(headers.connection);
   const out = {};
   for (const [name, value] of Object.entries(headers)) {
     const lower = name.toLowerCase();
@@ -48,9 +48,11 @@ function forwardHeaders(headers, host, credentialHeaders) {
 }
 
 function responseHeaders(headers) {
+  const named = connectionNames(headers.get("connection"));
   const out = {};
   headers.forEach((value, name) => {
-    if (!HOP.has(name.toLowerCase())) out[name] = value;
+    const lower = name.toLowerCase();
+    if (!HOP.has(lower) && !named.has(lower)) out[name] = value;
   });
   return out;
 }
@@ -62,7 +64,7 @@ function responseHeaders(headers) {
  * upstream URL and the resolved path must stay inside `base`; `credentialHeaders` is what proves the request
  * to upstream (Authorization, and for Codex, chatgpt-account-id).
  */
-export async function forward(target, request, fetchImpl = globalThis.fetch) {
+export async function forward(target, request, fetchImpl = globalThis.fetch, inspect) {
   const upstream = new URL(target.path, target.origin);
   if (upstream.origin !== target.origin || !upstream.pathname.startsWith(target.base)) {
     throw new Error("upstream origin mismatch");
@@ -74,10 +76,22 @@ export async function forward(target, request, fetchImpl = globalThis.fetch) {
   };
   if (request.method === "GET" || request.method === "HEAD") {
     request.body?.resume?.();
+  } else if (inspect?.onRequestChunk) {
+    const tee = new Transform({
+      transform(chunk, _encoding, done) {
+        inspect.onRequestChunk(chunk);
+        done(null, chunk);
+      },
+    });
+    request.body.on("error", (err) => tee.destroy(err));
+    request.body.pipe(tee);
+    init.body = Readable.toWeb(tee);
+    init.duplex = "half";
   } else {
     init.body = Readable.toWeb(request.body);
     init.duplex = "half";
   }
+  inspect?.onSent?.({ url: upstream.href, headers: init.headers });
   const res = await fetchImpl(upstream.href, init);
   return {
     status: res.status,

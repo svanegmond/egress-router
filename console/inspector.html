@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Inspector · egress router</title>
+<link rel="stylesheet" href="/console/console.css">
+<style>
+  .page { padding-bottom: 28px; gap: 14px; }
+  .head { flex-wrap: wrap; }
+  .head-title { display: flex; align-items: center; gap: 12px; }
+  .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); animation: insp-pulse 1.8s ease-in-out infinite; }
+  @keyframes insp-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .win-form { display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 8px; background: var(--bg-card); border: 1px solid var(--border); }
+  .win-form label { font-size: var(--fs-xs); color: var(--fg-dim); padding-left: 4px; font-weight: 600; }
+  .win-input { width: 68px; padding: 3px 7px; font-family: var(--mono); font-size: var(--fs-sm); text-align: right; color: var(--fg); background: var(--bg); border: 1px solid var(--border-strong); border-radius: 5px; }
+  .win-input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+
+  .filters { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; }
+  .filters .search { flex: 1 1 220px; min-width: 180px; }
+  .filters select.input { width: auto; min-width: 130px; padding: 6px 10px; font-size: var(--fs-sm); }
+  .filters .input { padding: 6px 10px; font-size: var(--fs-sm); }
+  .toggle-407 { border-color: var(--border-strong); color: var(--fg-dim); }
+  .toggle-407[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-border); color: var(--fg); }
+  .insp-err { margin: 0; font-family: var(--mono); font-size: var(--fs-code); color: var(--danger); }
+
+  .empty-card { padding: 36px 28px; display: grid; gap: 12px; justify-items: start; max-width: 680px; }
+  .empty-card p { color: var(--fg-dim); max-width: 56ch; }
+
+  /* ---- split workbench ---- */
+  .workbench { display: grid; grid-template-columns: minmax(400px, 1fr) minmax(520px, 1.3fr); gap: 14px; align-items: stretch; height: calc(100vh - 208px); min-height: 460px; }
+  .pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .pane-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--bg-panel); }
+  .pane-head-actions { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .pane-scroll { flex: 1; overflow: auto; min-height: 0; position: relative; }
+
+  /* ---- hit list (adaptive 2-to-3 line ledger) ---- */
+  .hits { display: grid; }
+  .hit { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; gap: 3px 10px; align-items: center; padding: 7px 12px; border: 0; border-bottom: 1px solid var(--border); background: transparent; color: inherit; text-align: left; font: inherit; cursor: pointer; width: 100%; }
+  .hit:hover { background: color-mix(in srgb, var(--bg-elev) 65%, transparent); }
+  .hit[aria-selected="true"] { background: var(--bg-elev); box-shadow: inset 3px 0 0 var(--accent); }
+  .hit .status { grid-row: 1 / span 2; align-self: center; }
+  .hit-row1 { grid-column: 2; min-width: 0; display: flex; align-items: baseline; gap: 6px; }
+  .hit-r1-right { grid-column: 3; display: flex; align-items: baseline; gap: 7px; justify-content: flex-end; white-space: nowrap; }
+  .hit-row2 { grid-column: 2; min-width: 0; display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; font-size: var(--fs-xs); color: var(--fg-dim); }
+  .hit-r2-right { grid-column: 3; display: flex; justify-content: flex-end; align-items: center; }
+  .hit-row3 { grid-column: 2 / 4; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); line-height: 1.35; }
+  .hit-row3.tools { font-family: var(--mono); color: var(--grant); }
+  .hit-row3.preview { color: var(--fg-dim); }
+  .hit-row3.warn { color: var(--warn); }
+  .hit-row3.err { color: var(--danger); }
+  .method { font-family: var(--mono); font-size: var(--fs-xs); font-weight: 700; color: var(--fg-dim); flex: none; }
+  .path, .hit-title { font-family: var(--mono); font-size: var(--fs-code); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hit-title { color: var(--fg); font-weight: 560; }
+  .hit-row2 .sep { color: var(--fg-faint); flex: none; }
+  .hit-row2 .hit-seq { font-family: var(--mono); color: var(--fg-faint); flex: none; }
+  .hit-row2 .hit-route { font-family: var(--mono); flex: none; }
+  .hit-row2 .hit-tok { font-family: var(--mono); color: var(--fg-faint); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .hit-cost { font-family: var(--mono); font-size: var(--fs-xs); color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+  .hit-ms { font-family: var(--mono); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; color: var(--fg); }
+
+  .status { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; padding: 2px 7px; border-radius: 5px; font-family: var(--mono); font-size: var(--fs-xs); font-weight: 700; border: 1px solid var(--border-strong); background: var(--bg); color: var(--fg-dim); }
+  .status[data-tone="ok"] { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); background: color-mix(in srgb, var(--ok) 10%, var(--bg)); }
+  .status[data-tone="warn"] { color: var(--warn); border-color: var(--warn-border); background: var(--warn-soft); }
+  .status[data-tone="danger"] { color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
+  .status[data-tone="live"] { color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft); }
+
+  /* ---- waterfall bars (colorblind-safe Okabe-Ito) ---- */
+  .mini-bar { display: flex; gap: 1px; width: 92px; height: 7px; border-radius: 3px; overflow: hidden; background: var(--bg); border: 1px solid var(--border); }
+  .wf-bar { display: flex; gap: 2px; width: 100%; height: 9px; border-radius: 5px; overflow: hidden; background: var(--bg); border: 1px solid var(--border); }
+  .seg-cred { background: #cbd5e1; }
+  .seg-up { background: #3b82f6; }
+  .seg-ttft { background: #fde047; }
+  .seg-body { background: #ea580c; }
+  .seg-router { background: #64748b; }
+
+  /* ---- detail pane ---- */
+  .detail-empty { display: grid; place-items: center; height: 100%; color: var(--fg-faint); padding: 28px; text-align: center; }
+  .detail-wrap { padding: 8px 16px 24px; display: grid; gap: 8px; align-content: start; }
+  .detail-head-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .detail-url-inline { font-family: var(--mono); font-size: var(--fs-xs); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .cred-chip { flex: none; font-family: var(--mono); color: var(--fg-dim); }
+  .id-btn { border: 1px solid var(--border); background: var(--bg); color: var(--fg-dim); font-family: var(--mono); font-size: var(--fs-xs); padding: 2px 8px; border-radius: 5px; cursor: pointer; flex: none; }
+  .id-btn:hover { color: var(--fg); border-color: var(--border-strong); }
+
+  .triage-banner { padding: 7px 12px; border-radius: 8px; font-size: var(--fs-sm); line-height: 1.4; border: 1px solid var(--danger-border); background: var(--danger-soft); color: var(--fg); word-break: break-word; }
+  .triage-banner[data-tone="warn"] { border-color: var(--warn-border); background: var(--warn-soft); }
+  .triage-banner b { color: var(--danger); font-weight: 650; }
+  .triage-banner[data-tone="warn"] b { color: var(--warn); }
+
+  .wf-card { padding: 7px 11px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; display: grid; gap: 6px; }
+  .wf-bar { display: flex; gap: 2px; width: 100%; height: 8px; border-radius: 4px; overflow: hidden; background: var(--bg); border: 1px solid var(--border); }
+  .wf-legend { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--fs-xs); color: var(--fg-dim); font-variant-numeric: tabular-nums; line-height: 1.35; }
+  .wf-legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .wf-legend i { width: 7px; height: 7px; border-radius: 2px; display: inline-block; flex: none; }
+  .wf-legend .wf-sep { color: var(--border-strong); }
+  .wf-legend .wf-val { font-family: var(--mono); color: var(--fg); }
+
+  .tabs-bar { position: sticky; top: -1px; z-index: 10; background: var(--bg-card); margin: 0 -16px; padding: 2px 16px 0; display: flex; align-items: stretch; gap: 4px; border-bottom: 1px solid var(--border); box-shadow: 0 4px 12px color-mix(in srgb, var(--bg) 55%, transparent); }
+  .tab-btn { position: relative; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; background: transparent; color: var(--fg-dim); padding: 7px 14px; font: inherit; font-size: var(--fs-sm); font-weight: 560; cursor: pointer; }
+  .tab-btn:hover { color: var(--fg); }
+  .tab-btn[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); font-weight: 650; }
+  .exchange-divider { display: flex; align-items: center; gap: 8px; margin: 2px 0; }
+  .exchange-divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+
+  /* ---- headers & wire diff ---- */
+  .hdr-box { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
+  .hdr-toggle { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 11px; border: 0; background: var(--bg-panel); color: var(--fg); font: inherit; text-align: left; cursor: pointer; }
+  .hdr-toggle:hover { background: var(--bg-elev); }
+  .hdr-toggle .chev { font-family: var(--mono); font-size: var(--fs-xs); color: var(--fg-dim); width: 12px; text-align: center; }
+  .hdr-toggle .hdr-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+  .hdr-empty { display: flex; align-items: center; justify-content: space-between; padding: 7px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-panel); }
+
+  .hdr-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: var(--fs-xs); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .hdr-box .hdr-table { border: 0; border-top: 1px solid var(--border); border-radius: 0; }
+  .hdr-table td { padding: 5px 10px; border-bottom: 1px solid var(--border); vertical-align: top; word-break: break-all; }
+  .hdr-table tr:last-child td { border-bottom: 0; }
+  .hdr-table .hk { width: 205px; color: var(--fg-dim); white-space: nowrap; }
+  .hdr-table .hv.redacted { color: var(--warn); font-style: italic; }
+  .hdr-table .hv.changed, .hdr-table .hv-new { color: var(--grant); }
+  .hdr-table .hv-old { color: var(--fg-faint); text-decoration: line-through; }
+  .hdr-table tr.hdr-stripped td { color: var(--fg-faint); background: color-mix(in srgb, var(--bg-panel) 55%, var(--bg)); }
+  .hdr-table tr.hdr-stripped .hk, .hdr-table tr.hdr-stripped .hv-val { text-decoration: line-through; }
+  .hdr-badge { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 11px; font-style: normal; text-decoration: none; vertical-align: baseline; border: 1px solid var(--border-strong); color: var(--fg-dim); background: var(--bg-panel); }
+  .hdr-badge.router { color: var(--grant); border-color: var(--grant-border); background: var(--grant-soft); }
+  .hdr-badge.stripped { color: var(--fg-dim); border-color: var(--border); background: var(--bg-elev); }
+  .wire-url { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); font-family: var(--mono); font-size: var(--fs-xs); min-width: 0; }
+  .wire-url-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+  .wire-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+  .codebox { margin: 0; padding: 11px 13px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-family: var(--mono); font-size: var(--fs-xs); line-height: 1.5; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+  .jk { color: var(--grant); }
+  .js { color: var(--ok); }
+  .jn { color: var(--warn); }
+  .jb { color: var(--accent); }
+
+  /* ---- insight & media ---- */
+  .ins-stack { display: grid; gap: 10px; }
+  .ins-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .ins-block { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
+  .ins-block > summary { display: flex; align-items: center; gap: 8px; padding: 7px 11px; background: var(--bg-panel); cursor: pointer; list-style: none; user-select: none; flex-wrap: wrap; }
+  .ins-block > summary::-webkit-details-marker { display: none; }
+  .ins-block > summary::before { content: "▸"; font-family: var(--mono); font-size: var(--fs-xs); color: var(--fg-dim); width: 10px; }
+  .ins-block[open] > summary::before { content: "▾"; }
+  .ins-block[open] > summary { border-bottom: 1px solid var(--border); }
+  .ins-head { display: flex; align-items: center; gap: 8px; padding: 6px 11px; background: var(--bg-panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .ins-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 5px; font-family: var(--mono); font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; background: var(--bg-elev); color: var(--fg-dim); border: 1px solid var(--border-strong); }
+  .ins-badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); background: color-mix(in srgb, var(--ok) 10%, var(--bg)); }
+  .ins-badge.tool { color: var(--grant); border-color: var(--grant-border); background: var(--grant-soft); }
+  .ins-badge.user { color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft); }
+  .ins-badge.think { color: var(--warn); border-color: var(--warn-border); background: var(--warn-soft); }
+  .ins-text { padding: 10px 12px; font-size: var(--fs-sm); line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+  .ins-text.dim-text { color: var(--fg-dim); }
+  .ins-json { margin: 0; padding: 10px 12px; font-family: var(--mono); font-size: var(--fs-xs); line-height: 1.48; white-space: pre-wrap; word-break: break-word; overflow-x: auto; }
+  .raw-fallback { max-height: 220px; overflow: auto; }
+  .ins-turn-body { padding: 10px 12px; display: grid; gap: 8px; }
+  .ins-turn-body > .ins-text { padding: 0; }
+  .tool-chips { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .tool-chip { padding: 0 6px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border); font-family: var(--mono); font-size: var(--fs-xs); color: var(--fg); }
+  .tool-list { padding: 8px 12px; display: grid; gap: 8px; }
+  .tool-def { padding: 8px 10px; border-radius: 6px; background: var(--bg-panel); border: 1px solid var(--border); display: grid; gap: 4px; }
+  .tool-def pre { margin: 4px 0 0; padding: 6px 8px; border-radius: 5px; background: var(--bg); font-family: var(--mono); font-size: var(--fs-xs); white-space: pre-wrap; word-break: break-word; }
+
+  .media-card { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--bg-panel); border: 1px solid var(--border); display: grid; gap: 6px; justify-items: start; max-width: 100%; }
+  .img-thumb-btn { padding: 3px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); cursor: zoom-in; display: inline-flex; align-items: center; justify-content: center; }
+  .img-thumb-btn:hover { border-color: var(--accent-border); }
+  .img-thumb-btn img { max-width: 180px; max-height: 72px; min-height: 28px; object-fit: contain; display: block; border-radius: 3px; }
+  img.pixelated { image-rendering: pixelated; }
+  .audio-card { color-scheme: dark; width: 100%; max-width: 380px; }
+  .audio-card audio { width: 100%; height: 34px; color-scheme: dark; display: block; }
+  .lightbox-stage { display: grid; place-items: center; padding: 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); max-height: 62vh; overflow: auto; }
+  .lightbox-stage img { max-width: 100%; max-height: 56vh; object-fit: contain; display: block; }
+  .lightbox-stage img.pixelated { min-width: 160px; min-height: 160px; image-rendering: pixelated; }
+
+  /* ---- compact SSE frames ---- */
+  .sse-frames { display: grid; gap: 4px; }
+  .sse-frame { border: 1px solid var(--border); border-radius: 6px; background: var(--bg); overflow: hidden; }
+  .sse-frame > summary { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-family: var(--mono); font-size: var(--fs-xs); cursor: pointer; list-style: none; user-select: none; }
+  .sse-frame > summary::-webkit-details-marker { display: none; }
+  .sse-frame > summary::before { content: "▸"; color: var(--fg-faint); width: 10px; flex: none; }
+  .sse-frame[open] > summary::before { content: "▾"; }
+  .sse-frame[open] > summary { background: var(--bg-panel); border-bottom: 1px solid var(--border); }
+  .sse-frame > summary:hover { background: var(--bg-elev); }
+  .sse-frame-num { color: var(--fg-faint); min-width: 28px; flex: none; }
+  .sse-frame-ev { color: var(--grant); font-weight: 600; flex: none; }
+  .sse-frame-sum { color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .sse-frame-body { margin: 0; padding: 8px 10px; font-family: var(--mono); font-size: var(--fs-xs); line-height: 1.45; white-space: pre-wrap; word-break: break-word; overflow-x: auto; }
+
+  .toast { right: 22px; left: auto; transform: none; }
+  @media (max-width: 960px) {
+    .workbench { grid-template-columns: 1fr; height: auto; min-height: 0; }
+    .workbench > .pane:first-child { max-height: 340px; }
+  }
+</style>
+</head>
+<body>
+<main id="content" class="page"></main>
+<script src="/console/snapshot.js"></script>
+<script src="/console/console.js"></script>
+<script type="module">
+import {
+  barSegments, buildCurl, extractExchange, fmtBytes, fmtClock, fmtCompactNum, fmtCost, fmtMs,
+  fmtShortId, formatRetryAfter, highlightJson, isSse, parseInferenceRequest, parseInferenceResponse,
+  phasesOf, reassembleStream, renderHeadersTable, renderRequestInsight, renderResponseInsight,
+  renderSseFrames, statusTone, tryParseJson, tryPrettyJson,
+} from "/console/inspector-format.js";
+
+mountChrome("inspector", "Inspector");
+
+const PRESETS = [0, 25, 100, 250];
+const MAX_LIMIT = S.inspector?.maxLimit ?? 500;
+const TABS = [["exchange", "Exchange"], ["wire", "Wire"]];
+const VALID_TABS = new Set(TABS.map(([k]) => k));
+
+function readHash() {
+  const raw = location.hash.replace(/^#/, "");
+  if (!raw) return { hit: null, tab: null };
+  const params = new URLSearchParams(raw);
+  const tab = params.get("tab");
+  return { hit: params.get("hit") || null, tab: VALID_TABS.has(tab) ? tab : null };
+}
+
+const initialHash = readHash();
+const state = {
+  limit: S.inspector?.limit ?? 0,
+  count: S.inspector?.count ?? 0,
+  stats: null,
+  entries: [],
+  selectedSeq: null,
+  pinnedSeq: null,
+  detail: null,
+  detailLoading: false,
+  tab: initialHash.tab ?? "exchange",
+  userTabChoice: initialHash.tab,
+  reqBodyMode: "insight",
+  resBodyMode: "insight",
+  sseMode: "insight",
+  framesAllOpen: false,
+  headersOpen: { request: false, response: false },
+  bodyOpen: { request: false, response: true },
+  live: true,
+  filter: { q: "", egressor: "", upstream: "", status: "all", hide407: false },
+  error: "",
+};
+
+const detailCache = new Map();
+const tabScroll = new Map();
+let pendingHashHit = initialHash.hit;
+let renderedDetailSeq = null;
+let renderedDetailTab = null;
+let lastListSig = "";
+let pollTimer = null;
+
+function resetPerHitState() {
+  Object.assign(state, { reqBodyMode: "insight", resBodyMode: "insight", sseMode: "insight", framesAllOpen: false, headersOpen: { request: false, response: false }, bodyOpen: { request: false, response: true } });
+  tabScroll.clear();
+}
+
+function syncHash() {
+  const d = state.detail;
+  if (!d) return;
+  const next = `#hit=${encodeURIComponent(d.id || String(d.seq))}&tab=${encodeURIComponent(state.tab)}`;
+  if (location.hash !== next) history.replaceState(null, "", next);
+}
+
+function copyText(text, label = "Copied", btnEl = null) {
+  const ta = Object.assign(document.createElement("textarea"), { value: text });
+  ta.style.cssText = "position:fixed;opacity:0";
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (ok && btnEl) {
+    if (!btnEl.dataset.origLabel) btnEl.dataset.origLabel = btnEl.textContent;
+    btnEl.textContent = "Copied";
+    clearTimeout(btnEl._copyTimer);
+    btnEl._copyTimer = setTimeout(() => { if (btnEl.isConnected && btnEl.dataset.origLabel) btnEl.textContent = btnEl.dataset.origLabel; }, 1200);
+  }
+  toast(ok ? label : "Copy failed");
+}
+
+const prettyHtml = (val) => { const s = tryPrettyJson(val); return s !== null ? highlightJson(s) : esc(String(val ?? "")); };
+
+function openImageLightbox({ uri, mime, bytes, w, h }) {
+  const ext = (mime.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "") || "png";
+  const dims = w && h ? `${w}×${h} · ` : "";
+  const pix = w && h && w <= 64 && h <= 64 ? " pixelated" : "";
+  openModal(`<div class="row"><h2 id="modal-title" class="grow">Image preview</h2>${closeBtn}</div><p class="mono small dim">${esc(mime)} · ${esc(dims)}${fmtBytes(bytes)}</p><div class="lightbox-stage"><img src="${esc(uri)}" alt="Full resolution ${esc(mime)} image" class="${pix}"></div><div class="actions"><a class="btn sm" download="inspector-image.${esc(ext)}" href="${esc(uri)}">Download</a><button type="button" class="btn sm primary" data-close>Close</button></div>`);
+}
+
+/* ---- filtering & chrome ---- */
+
+function filteredEntries() {
+  const { q, egressor, upstream, status, hide407 } = state.filter;
+  const needle = q.trim().toLowerCase();
+  return state.entries.filter((e) => {
+    if (hide407 && (e.status === 407 || e.outcome === "unauthenticated")) return false;
+    if (egressor && (e.egressor ?? "") !== egressor) return false;
+    if (upstream && (e.upstream ?? "") !== upstream) return false;
+    if (status === "2xx" && !(e.status >= 200 && e.status < 300)) return false;
+    if (status === "err" && !(e.status >= 400 || e.error || e.incompleteStream)) return false;
+    if (status === "deny" && !(e.outcome === "deny" || e.outcome === "unauthenticated")) return false;
+    if (needle) {
+      const hay = `${e.status ?? ""} ${e.method} ${e.url} ${e.id} ${e.egressor ?? ""} ${e.upstream ?? ""} ${e.credential ?? ""} ${e.usage?.model ?? ""} ${e.requestedModel ?? ""} ${e.outcome ?? ""} ${e.error ?? ""} ${e.errorSummary ?? ""} ${e.denyReason ?? ""} ${e.incompleteStream ?? ""} ${e.searchText ?? ""}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
+function updateNavDot() {
+  const link = $('nav.nav a[href="inspector.html"]');
+  if (!link) return;
+  const existing = $(".rec-dot", link);
+  if (state.limit > 0 && !existing) link.insertAdjacentHTML("beforeend", `<span class="rec-dot" title="inspector recording (window ${state.limit})"></span>`);
+  else if (state.limit > 0 && existing) existing.title = `inspector recording (window ${state.limit})`;
+  else if (state.limit === 0 && existing) existing.remove();
+}
+
+function renderShell() {
+  const egressors = [...new Set([...S.egressors.map((e) => e.id), ...state.entries.map((e) => e.egressor).filter(Boolean)])].sort();
+  const upstreams = [...new Set([...S.upstreams.map((u) => u.id), ...state.entries.map((e) => e.upstream).filter(Boolean)])].sort();
+  const chip = state.limit > 0
+    ? `<span class="chip" data-tone="ok"><span class="pulse"></span>Recording · <span class="num" data-count>${state.count} / ${state.limit}</span></span>`
+    : `<span class="chip" data-tone=""><span class="dot"></span>Off · keep nothing</span>`;
+
+  $("#content").innerHTML = `
+    <div class="head">
+      <div class="head-title grow"><h1>Inspector</h1><div data-status-chip>${chip}</div></div>
+      <div class="controls">
+        <div class="seg" role="group" aria-label="Window presets">
+          ${PRESETS.map((n) => `<button type="button" data-preset="${n}" aria-pressed="${state.limit === n}">${n === 0 ? "Off" : n}</button>`).join("")}
+        </div>
+        <form class="win-form" data-win-form>
+          <label for="win-n">Window</label>
+          <input id="win-n" class="win-input" type="number" min="0" max="${MAX_LIMIT}" step="1" value="${state.limit}" data-limit-input aria-label="Window size">
+          <button type="submit" class="btn sm" data-set-limit>Set</button>
+        </form>
+        ${btn(state.live ? "Live" : "Paused", { cls: state.live ? "sm" : "sm ghost", attrs: `data-toggle-live aria-pressed="${state.live}"` })}
+        ${btn("Clear", { cls: "sm danger", attrs: `data-clear${state.count === 0 ? " disabled" : ""}` })}
+      </div>
+    </div>
+    <p class="insp-err" data-err role="alert" ${state.error ? "" : "hidden"}>${esc(state.error)}</p>
+    <div class="card filters" data-filters ${state.limit === 0 && state.entries.length === 0 ? "hidden" : ""}>
+      <input class="input search" type="search" placeholder="Filter by status, path, model, id, error…" value="${esc(state.filter.q)}" data-q aria-label="Search hits">
+      <select class="input" data-f-egressor aria-label="Filter by egressor"><option value="">All egressors</option>${egressors.map((id) => `<option value="${esc(id)}"${state.filter.egressor === id ? " selected" : ""}>${esc(id)}</option>`).join("")}</select>
+      <select class="input" data-f-upstream aria-label="Filter by upstream"><option value="">All upstreams</option>${upstreams.map((id) => `<option value="${esc(id)}"${state.filter.upstream === id ? " selected" : ""}>${esc(id)}</option>`).join("")}</select>
+      <div class="seg" role="group" aria-label="Status filter">
+        ${[["all", "All"], ["2xx", "2xx"], ["err", "Errors"], ["deny", "Denied"]].map(([k, l]) => `<button type="button" data-f-status="${k}" aria-pressed="${state.filter.status === k}">${l}</button>`).join("")}
+      </div>
+      <button type="button" class="btn sm ghost toggle-407" data-toggle-407 aria-pressed="${state.filter.hide407}" title="Hide 407 unauthenticated probes">Hide 407</button>
+    </div>
+    <div data-stage></div>
+  `;
+
+  $$("[data-preset]").forEach((b) => b.addEventListener("click", () => setLimit(Number(b.dataset.preset))));
+  $("[data-win-form]").addEventListener("submit", (e) => { e.preventDefault(); setLimit(Number($("[data-limit-input]").value)); });
+  $("[data-toggle-live]").addEventListener("click", () => { state.live = !state.live; updateLiveButton(); schedulePoll(); });
+  $("[data-clear]").addEventListener("click", () => clearHits());
+  $("[data-q]").addEventListener("input", (e) => { state.filter.q = e.target.value; renderStage(); });
+  $("[data-f-egressor]").addEventListener("change", (e) => { state.filter.egressor = e.target.value; renderStage(); });
+  $("[data-f-upstream]").addEventListener("change", (e) => { state.filter.upstream = e.target.value; renderStage(); });
+  $$("[data-f-status]").forEach((b) => b.addEventListener("click", () => {
+    state.filter.status = b.dataset.fStatus;
+    $$("[data-f-status]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.fStatus === state.filter.status)));
+    renderStage();
+  }));
+  $("[data-toggle-407]").addEventListener("click", (e) => {
+    state.filter.hide407 = !state.filter.hide407;
+    e.currentTarget.setAttribute("aria-pressed", String(state.filter.hide407));
+    renderStage();
+  });
+
+  renderStage();
+  updateNavDot();
+}
+
+function updateHeaderStatus() {
+  const chipEl = $("[data-status-chip]");
+  if (chipEl) {
+    const st = state.stats;
+    const ratio = st && st.storedBytes > 0 && st.rawBytes > st.storedBytes ? ` (${(st.rawBytes / st.storedBytes).toFixed(1)}×)` : "";
+    const memText = st && st.storedBytes > 0 ? ` · ${fmtBytes(st.storedBytes)} RAM${ratio}` : "";
+    const memTitle = st && st.rawBytes > 0 ? ` title="${esc(`${fmtBytes(st.rawBytes)} captured → ${fmtBytes(st.storedBytes)} in RAM (cap ${fmtBytes(st.bodyMax)})`)}"` : "";
+    chipEl.innerHTML = state.limit > 0
+      ? `<span class="chip" data-tone="ok"${memTitle}><span class="pulse"></span>Recording · <span class="num" data-count>${state.count} / ${state.limit}</span>${esc(memText)}</span>`
+      : `<span class="chip" data-tone=""><span class="dot"></span>Off · keep nothing</span>`;
+  }
+  $$("[data-preset]").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.preset) === state.limit)));
+  const input = $("[data-limit-input]");
+  if (input && document.activeElement !== input) input.value = String(state.limit);
+  const clearBtn = $("[data-clear]");
+  if (clearBtn) clearBtn.disabled = state.count === 0;
+  const filters = $("[data-filters]");
+  if (filters) filters.hidden = state.limit === 0 && state.entries.length === 0;
+  const errEl = $("[data-err]");
+  if (errEl) { errEl.textContent = state.error; errEl.hidden = !state.error; }
+  const btn407 = $("[data-toggle-407]");
+  if (btn407) {
+    const count407 = state.entries.filter((e) => e.status === 407 || e.outcome === "unauthenticated").length;
+    btn407.textContent = count407 > 0 ? `Hide 407 (${count407})` : "Hide 407";
+    btn407.setAttribute("aria-pressed", String(state.filter.hide407));
+  }
+  updateNavDot();
+}
+
+function resetFilters() {
+  state.filter = { q: "", egressor: "", upstream: "", status: "all", hide407: false };
+  if ($("[data-q]")) $("[data-q]").value = "";
+  if ($("[data-f-egressor]")) $("[data-f-egressor]").value = "";
+  if ($("[data-f-upstream]")) $("[data-f-upstream]").value = "";
+  $$("[data-f-status]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.fStatus === "all")));
+  updateHeaderStatus();
+  renderStage();
+}
+
+function updateLiveButton() {
+  const b = $("[data-toggle-live]");
+  if (!b) return;
+  b.textContent = state.live ? "Live" : "Paused";
+  b.setAttribute("aria-pressed", String(state.live));
+  b.classList.toggle("ghost", !state.live);
+}
+
+/* ---- hit list & detail pane ---- */
+
+function computeListSig(rows) {
+  return `${rows.map((r) => `${r.seq}:${r.status ?? ""}:${r.inFlight ? 1 : 0}:${r.timings.total ?? ""}:${r.usage?.output ?? ""}:${r.errorSummary ?? ""}:${r.denyReason ?? ""}:${r.incompleteStream ?? ""}:${r.tools?.length ?? 0}:${r.replyPreview ? 1 : 0}`).join("|")}|sel:${state.selectedSeq ?? ""}|n:${state.entries.length}`;
+}
+
+function renderStage() {
+  const stage = $("[data-stage]");
+  if (!stage) return;
+
+  if (state.limit === 0 && state.entries.length === 0) {
+    lastListSig = "";
+    stage.innerHTML = `<section class="card empty-card"><h2>Inspector is off</h2><p>The window is set to <code>0</code> (keep nothing). Router hits are not captured in memory or written to disk. Set a window size above to inspect requests, forwarded headers, responses, and timings live in memory.</p><div class="row">${btn("Keep last 25", { cls: "primary", attrs: 'data-quick="25"' })}${btn("Keep last 100", { attrs: 'data-quick="100"' })}</div></section>`;
+    $$("[data-quick]", stage).forEach((b) => b.addEventListener("click", () => setLimit(Number(b.dataset.quick))));
+    return;
+  }
+  if (state.entries.length === 0) {
+    lastListSig = "";
+    stage.innerHTML = `<section class="card empty-card"><div class="row"><span class="pulse"></span><h2>Listening in memory (up to ${state.limit} hits)</h2></div><p>No router traffic captured yet. Hits appear here automatically as egressors call the router, and vanish immediately when cleared or when the window is set back to <code>0</code>.</p></section>`;
+    return;
+  }
+
+  const rows = filteredEntries();
+  if (rows.length === 0) {
+    if (state.selectedSeq !== null || state.detail !== null) {
+      state.selectedSeq = null;
+      state.detail = null;
+      renderDetail();
+    }
+  } else if (state.pinnedSeq !== null && rows.some((r) => r.seq === state.pinnedSeq)) {
+    if (state.selectedSeq !== state.pinnedSeq) { state.selectedSeq = state.pinnedSeq; loadDetail(state.selectedSeq); }
+  } else if (state.selectedSeq !== null && !rows.some((r) => r.seq === state.selectedSeq)) {
+    state.selectedSeq = rows[0]?.seq ?? null;
+    if (state.selectedSeq !== null) loadDetail(state.selectedSeq);
+  } else if (state.selectedSeq === null && rows.length > 0) {
+    state.selectedSeq = rows[0].seq;
+    loadDetail(state.selectedSeq);
+  }
+
+  const sig = computeListSig(rows);
+  const existingList = $("[data-hit-list]", stage);
+  if (existingList && sig === lastListSig) return;
+
+  const maxTotal = Math.max(0, ...rows.map((r) => phasesOf(r.timings).total));
+  const listHtml = rows.length === 0
+    ? `<div class="detail-empty"><div class="stack" style="justify-items:center"><p>No hits match the current filter.</p>${btn("Reset filters", { cls: "sm primary", attrs: "data-reset-filters" })}</div></div>`
+    : `<div class="hits">${rows.map((e) => {
+        const p = phasesOf(e.timings);
+        const scale = maxTotal > 0 && p.total > 0 ? Math.max(0.04, p.total / maxTotal) : 0;
+        const model = e.usage?.model || e.requestedModel;
+        const errNote = e.errorSummary || e.denyReason || e.incompleteStream || e.error || (e.outcome === "unauthenticated" ? "unauthenticated" : "");
+        const routeText = e.egressor && e.upstream && e.upstream !== "none" ? `${e.egressor} → ${e.upstream}` : (e.egressor || (e.upstream && e.upstream !== "none" ? e.upstream : ""));
+        const totalCost = (e.usage?.credit ?? 0) + (e.usage?.byok ?? 0);
+        const tokHint = e.usage
+          ? e.usage.cached > 0 && e.usage.input > 0
+            ? `${fmtCompactNum(e.usage.input)} (${Math.round((e.usage.cached / e.usage.input) * 100)}% cached)`
+            : `${fmtCompactNum(e.usage.input)} in · ${fmtCompactNum(e.usage.output)} out`
+          : "";
+        const headline = model
+          ? `<span class="hit-title" title="${esc(`${model} · ${e.method} ${e.url}`)}">${esc(model)}</span>`
+          : `<span class="method">${esc(e.method)}</span><span class="path" title="${esc(e.url)}">${esc(e.url)}</span>`;
+        let row3 = "";
+        if (errNote) row3 = `<div class="hit-row3 ${statusTone(e) === "warn" ? "warn" : "err"}" title="${esc(errNote)}">${esc(errNote)}</div>`;
+        else if (e.tools?.length) row3 = `<div class="hit-row3 tools" title="tools: ${esc(e.tools.join(", "))}">tools: ${esc(e.tools.join(", "))}</div>`;
+        else if (e.replyPreview) row3 = `<div class="hit-row3 preview" title="${esc(e.replyPreview)}">“${esc(e.replyPreview)}”</div>`;
+        const barTitle = p.forwarded ? `cred ${fmtMs(e.timings.credential)} · up ${fmtMs(e.timings.upstream)} · ttft ${fmtMs(e.timings.ttft)} · body ${fmtMs(p.body)}` : `router ${fmtMs(p.total)}`;
+        return `<button type="button" class="hit" data-seq="${e.seq}" aria-selected="${e.seq === state.selectedSeq}">
+          <span class="status" data-tone="${statusTone(e)}">${e.inFlight ? "…" : (e.status ?? "—")}</span>
+          <div class="hit-row1">${headline}</div>
+          <div class="hit-r1-right">${totalCost > 0 ? `<span class="hit-cost">${fmtCost(totalCost)}</span>` : ""}<span class="hit-ms">${e.inFlight ? "in flight" : fmtMs(e.timings.total)}</span></div>
+          <div class="hit-row2">
+            <span class="hit-seq num">#${e.seq}</span><span class="sep">·</span><span class="num" title="${esc(e.at)}">${fmtClock(e.at)}</span>
+            ${routeText ? `<span class="sep">·</span><span class="hit-route">${esc(routeText)}</span>` : ""}
+            ${tokHint ? `<span class="sep">·</span><span class="hit-tok">${esc(tokHint)}</span>` : ""}
+          </div>
+          <div class="hit-r2-right"><span class="mini-bar" title="${esc(barTitle)}">${barSegments(p, scale)}</span></div>
+          ${row3}
+        </button>`;
+      }).join("")}</div>`;
+
+  lastListSig = sig;
+  if (existingList) {
+    const scrollTop = existingList.scrollTop;
+    const countLabel = $("[data-hit-count]", stage);
+    if (countLabel) countLabel.textContent = `${rows.length}${rows.length !== state.entries.length ? ` of ${state.entries.length}` : ""}`;
+    existingList.innerHTML = listHtml;
+    existingList.scrollTop = scrollTop;
+    $$(".hit", existingList).forEach((b) => b.addEventListener("click", () => selectSeq(Number(b.dataset.seq))));
+    $("[data-reset-filters]", existingList)?.addEventListener("click", resetFilters);
+    return;
+  }
+
+  stage.innerHTML = `<div class="workbench">
+    <section class="card pane" aria-label="Captured hits">
+      <div class="pane-head"><span class="eyebrow">Hits · <span class="num" data-hit-count>${rows.length}${rows.length !== state.entries.length ? ` of ${state.entries.length}` : ""}</span></span><span class="faint small">↑ / ↓ to step</span></div>
+      <div class="pane-scroll" data-hit-list>${listHtml}</div>
+    </section>
+    <section class="card pane" aria-label="Hit detail" data-detail-pane></section>
+  </div>`;
+  $$(".hit", stage).forEach((b) => b.addEventListener("click", () => selectSeq(Number(b.dataset.seq))));
+  $("[data-reset-filters]", stage)?.addEventListener("click", resetFilters);
+  renderDetail();
+}
+
+function renderCollapsibleHeaders(key, headers, compareAgainst = null, opts = {}) {
+  const count = Object.keys(headers ?? {}).length;
+  const strippedCount = compareAgainst ? Object.keys(compareAgainst).filter((k) => !(k in (headers ?? {}))).length : 0;
+  if (count === 0 && strippedCount === 0) return `<div class="hdr-empty"><span class="eyebrow">Headers</span><span class="faint small">No headers</span></div>`;
+  const open = Boolean(state.headersOpen[key]);
+  let preview = headers?.["content-type"] ? String(headers["content-type"]).split(";")[0] : "";
+  if (compareAgainst) {
+    let rewritten = 0;
+    for (const [k, v] of Object.entries(headers ?? {})) {
+      if (v !== "[redacted]" && compareAgainst[k] !== v) rewritten++;
+    }
+    const notes = [rewritten > 0 ? `${rewritten} rewritten` : "", strippedCount > 0 ? `${strippedCount} stripped` : ""].filter(Boolean).join(" · ");
+    if (notes) preview = notes;
+  }
+  return `<div class="hdr-box"><button type="button" class="hdr-toggle" data-toggle-headers="${key}" aria-expanded="${open}"><span class="chev">${open ? "▾" : "▸"}</span><span class="eyebrow">Headers (${count})</span><span class="faint small mono grow hdr-preview">${esc(preview)}</span></button>${open ? renderHeadersTable(headers, compareAgainst, opts) : ""}</div>`;
+}
+
+function renderWireBody(d, which, { allowSse = false, earlyReject = false } = {}) {
+  const { body, headers, bytes, truncated } = which === "request" ? d.asked : d.received;
+  const copyAttr = which === "request" ? "data-copy-req" : "data-copy-res";
+  if (!body) {
+    if (which === "request" && (d.method === "GET" || d.method === "HEAD") && !earlyReject) return "";
+    const note = earlyReject ? "Request body was not read (rejected early before forwarding)." : `Empty ${which} body (${fmtBytes(bytes)}).`;
+    return `<p class="faint small">${note}</p>`;
+  }
+  const open = Boolean(state.bodyOpen[which]);
+  const bodyLabel = which === "request" ? "Request body" : "Response body";
+  const ctx = { url: d.url, upstream: d.upstream, bytes, truncated };
+  const sse = allowSse && isSse(headers, body);
+  const parsedJson = !sse ? tryParseJson(body) : null;
+  const ir = sse
+    ? reassembleStream(body, ctx)
+    : parsedJson
+      ? (which === "request" ? parseInferenceRequest(parsedJson, ctx) : parseInferenceResponse(parsedJson, headers, ctx))
+      : which === "request"
+        ? parseInferenceRequest(body, ctx)
+        : null;
+  const truncChip = truncated ? `<span class="chip" data-tone="warn">truncated · ${fmtBytes(body.length)} of ${fmtBytes(bytes)}</span>` : `<span class="faint small num">${fmtBytes(bytes)}</span>`;
+  let bar = `<div class="wire-bar"><div class="row"><button type="button" class="btn sm ghost" data-toggle-body="${which}" aria-expanded="${open}" style="padding:2px 6px"><span class="mono">${open ? "▾" : "▸"}</span> ${bodyLabel}</button>${truncChip}</div><div class="row">`;
+  let content = "";
+
+  if (sse) {
+    const mode = state.sseMode;
+    bar += `<div class="seg" role="group" aria-label="SSE view">${[["insight", "Insight"], ["frames", `Frames (${ir.frames.length})`], ["raw", "Raw"]].map(([k, l]) => `<button type="button" data-sse-mode="${k}" aria-pressed="${mode === k}">${l}</button>`).join("")}</div>`;
+    if (mode === "frames") bar += btn(state.framesAllOpen ? "Collapse all" : "Expand all", { cls: "sm ghost", attrs: "data-toggle-frames-all" });
+    if (open) content = mode === "raw" ? `<pre class="codebox">${esc(body)}</pre>` : mode === "frames" ? renderSseFrames(ir.frames, { allOpen: state.framesAllOpen }) : renderResponseInsight(ir, { allOpen: state.framesAllOpen });
+  } else if (parsedJson !== null || ir) {
+    const rawMode = which === "request" ? state.reqBodyMode : state.resBodyMode;
+    const mode = !ir && rawMode === "insight" ? "pretty" : !parsedJson && rawMode === "pretty" ? "insight" : rawMode;
+    const modeBtns = ir && parsedJson ? [["insight", "Insight"], ["pretty", "Pretty"], ["raw", "Raw"]] : ir ? [["insight", "Insight"], ["raw", "Raw"]] : [["pretty", "Pretty"], ["raw", "Raw"]];
+    bar += `<div class="seg" role="group" aria-label="Body view">${modeBtns.map(([k, l]) => `<button type="button" data-body-mode="${which}:${k}" aria-pressed="${mode === k}">${l}</button>`).join("")}</div>`;
+    if (open) content = mode === "insight" ? (which === "request" ? renderRequestInsight(ir) : renderResponseInsight(ir)) : mode === "pretty" ? `<pre class="codebox">${prettyHtml(parsedJson)}</pre>` : `<pre class="codebox">${esc(body)}</pre>`;
+  } else if (open) {
+    content = `<pre class="codebox">${esc(body)}</pre>`;
+  }
+  bar += `${btn("Copy", { cls: "sm", attrs: copyAttr })}</div></div>`;
+  return `<div class="stack">${bar}${content}</div>`;
+}
+
+function renderWire(d) {
+  const earlyReject = d.outcome === "deny" || d.outcome === "unauthenticated" || d.outcome === "bad";
+  const hasForwardedBody = d.asked.bytes > 0 && d.method !== "GET" && d.method !== "HEAD";
+  const targetRow = d.sent
+    ? `<div class="wire-url"><span class="faint">→</span><span class="wire-url-text" title="${esc(d.sent.url)}">${esc(d.sent.url)}</span>${hasForwardedBody ? `<span class="chip" data-tone="ok">body unchanged</span>` : ""}${btn("Copy URL", { cls: "sm ghost", attrs: "data-copy-target" })}</div>`
+    : `<p class="faint small">Not forwarded upstream (outcome: <code>${esc(d.outcome ?? "unknown")}</code>).</p>`;
+  const reqHeaders = d.sent
+    ? renderCollapsibleHeaders("request", d.sent.headers, d.asked.headers, { credential: d.credential })
+    : renderCollapsibleHeaders("request", d.asked.headers);
+  const resHeaders = renderCollapsibleHeaders("response", d.received.headers);
+  return `<div class="stack">
+    <div class="exchange-divider" style="margin-top:0"><span class="eyebrow">Request · ${esc(d.method)}</span></div>
+    ${targetRow}
+    ${reqHeaders}
+    ${renderWireBody(d, "request", { earlyReject })}
+    <div class="exchange-divider"><span class="eyebrow">Response · ${d.inFlight ? "in flight" : (d.status ?? "—")}</span></div>
+    ${resHeaders}
+    ${renderWireBody(d, "response", { allowSse: true })}
+  </div>`;
+}
+
+function renderExchange(d, ex) {
+  const parts = [];
+  if (ex.request) parts.push(renderRequestInsight(ex.request, { collapseSystem: true, compactHistory: true }));
+  else if (d.asked?.body) {
+    const truncBadge = d.asked.truncated ? `<span class="chip" data-tone="warn">truncated · ${fmtBytes(d.asked.body.length)} of ${fmtBytes(d.asked.bytes)}</span>` : `<span class="faint small num">${fmtBytes(d.asked.bytes)}</span>`;
+    parts.push(`<details class="ins-block"${d.asked.truncated ? "" : " open"}><summary><span class="ins-badge user">Request</span>${truncBadge}</summary><pre class="ins-json raw-fallback">${ex.askedObj ? prettyHtml(ex.askedObj) : esc(d.asked.body)}</pre></details>`);
+  }
+
+  parts.push(`<div class="exchange-divider"><span class="eyebrow">Response · ${d.inFlight ? "in flight" : (d.status ?? "—")}</span></div>`);
+
+  if (!d.received?.body) parts.push(`<p class="faint small">No response body (${fmtBytes(d.received?.bytes ?? 0)}).</p>`);
+  else if (ex.response) parts.push(renderResponseInsight(ex.response));
+  else if (ex.receivedObj !== null) parts.push(`<pre class="codebox">${prettyHtml(ex.receivedObj)}</pre>`);
+  else parts.push(`<pre class="codebox">${esc(d.received.body)}</pre>`);
+  return `<div class="ins-stack">${parts.join("")}</div>`;
+}
+
+function renderTriageBanner(d, retryAfter) {
+  if (!d.denyReason && !d.errorSummary && !d.incompleteStream && !d.error && !(d.status >= 400) && !retryAfter) return "";
+  const tone = statusTone(d) === "warn" ? "warn" : "danger";
+  const retryBadge = retryAfter ? ` <span class="chip" data-tone="warn">Retry after ${esc(retryAfter)}</span>` : "";
+  if (d.denyReason) return `<div class="triage-banner" data-tone="danger"><b>Denied (403)</b> — ${esc(d.denyReason)}${retryBadge}</div>`;
+  if (d.outcome === "unauthenticated") return `<div class="triage-banner" data-tone="danger"><b>Unauthenticated (407)</b> — missing or invalid egressor key${retryBadge}</div>`;
+  if (d.incompleteStream) return `<div class="triage-banner" data-tone="warn"><b>Incomplete stream</b> — ${esc(d.incompleteStream)}${retryBadge}</div>`;
+  if (d.errorSummary) return `<div class="triage-banner" data-tone="${tone}"><b>${esc(d.status ? `HTTP ${d.status}` : (d.outcome ?? "Error"))}</b> — ${esc(d.errorSummary)}${retryBadge}</div>`;
+  if (d.error) return `<div class="triage-banner" data-tone="${tone}"><b>${esc(d.status ? `HTTP ${d.status}` : "Error")}</b> — ${esc(d.error)}${retryBadge}</div>`;
+  if (d.status >= 400) return `<div class="triage-banner" data-tone="${tone}"><b>HTTP ${esc(d.status)}</b>${d.outcome ? ` · ${esc(d.outcome)}` : ""}${retryBadge}</div>`;
+  return `<div class="triage-banner" data-tone="warn"><b>Rate limit notice</b>${retryBadge}</div>`;
+}
+
+function renderDetail() {
+  const pane = $("[data-detail-pane]");
+  if (!pane) return;
+  const d = state.detail;
+  if (!d) {
+    renderedDetailSeq = null;
+    renderedDetailTab = null;
+    const emptyMsg = state.detailLoading ? "Loading hit…" : state.entries.length > 0 && filteredEntries().length === 0 ? "No matching hit selected." : "Select a router hit to inspect what was asked, sent, received, and how long each phase took.";
+    pane.innerHTML = `<div class="detail-empty">${emptyMsg}</div>`;
+    return;
+  }
+
+  const existingScroller = $(".pane-scroll", pane);
+  if (renderedDetailSeq !== null && renderedDetailTab !== null && existingScroller) tabScroll.set(`${renderedDetailSeq}:${renderedDetailTab}`, existingScroller.scrollTop);
+  const isNewSeq = renderedDetailSeq !== d.seq;
+  if (renderedDetailSeq !== null && isNewSeq) resetPerHitState();
+  const ex = extractExchange(d);
+  const hasExchange = Boolean(ex.request || ex.response);
+  if (!hasExchange) {
+    state.tab = "wire";
+  } else if (isNewSeq) {
+    state.tab = state.userTabChoice ?? "exchange";
+  }
+  const nextScroll = !isNewSeq ? (tabScroll.get(`${d.seq}:${state.tab}`) ?? 0) : 0;
+
+  const p = phasesOf(d.timings);
+  const u = d.usage;
+  const retryAfter = formatRetryAfter(d.received?.headers);
+
+  const wfParts = [];
+  if (p.forwarded) {
+    if (d.timings.credential > 0) wfParts.push(`<span><i class="seg-cred"></i>Cred ${fmtMs(d.timings.credential)}</span>`);
+    if (d.timings.upstream !== null && d.timings.upstream !== undefined) wfParts.push(`<span><i class="seg-up"></i>Up ${fmtMs(d.timings.upstream)}</span>`);
+    if (d.timings.ttft !== null && d.timings.ttft !== undefined) wfParts.push(`<span><i class="seg-ttft"></i>TTFT ${fmtMs(d.timings.ttft)}</span>`);
+    if (p.body > 0) wfParts.push(`<span><i class="seg-body"></i>Body ${fmtMs(p.body)}</span>`);
+  } else {
+    wfParts.push(`<span><i class="seg-router"></i>Router ${fmtMs(p.total)}</span>`);
+  }
+  const metaParts = [`<span class="wf-val">${fmtBytes(d.asked.bytes)} ↑ · ${fmtBytes(d.received.bytes)} ↓</span>`];
+  if (u) {
+    const cachePct = u.cached > 0 && u.input > 0 ? ` (${Math.round((u.cached / u.input) * 100)}% cached)` : "";
+    const costStr = [u.credit > 0 ? fmtCost(u.credit) : "", u.byok > 0 ? `BYOK ${fmtCost(u.byok)}` : "", u.allowance > 0 ? `allow ${u.allowance}` : ""].filter(Boolean).join(" · ");
+    metaParts.push(`<span class="wf-val">${fmtCompactNum(u.input)} in${cachePct} · ${fmtCompactNum(u.output)} out${costStr ? ` · ${costStr}` : ""}</span>`);
+  }
+  if (d.headroom) {
+    const hw = Object.entries(d.headroom).map(([win, w]) => `${win} ${Math.max(0, Math.round(100 - w.used))}%`).join(" · ");
+    if (hw) metaParts.push(`<span class="wf-val">${esc(hw)}</span>`);
+  }
+  if (retryAfter) metaParts.push(`<span class="wf-val" style="color:var(--warn)">Retry ${esc(retryAfter)}</span>`);
+  const wfLegend = `${wfParts.join("")}<span class="wf-sep">|</span>${metaParts.join('<span class="wf-sep">|</span>')}`;
+
+  const tabBody = state.tab === "exchange" && hasExchange ? renderExchange(d, ex) : renderWire(d);
+  const tabsBar = hasExchange
+    ? `<div class="tabs-bar" role="tablist" aria-label="Hit view">${TABS.map(([k, label], i) => `<button type="button" class="tab-btn" role="tab" data-tab="${k}" aria-selected="${state.tab === k}" title="${label} (${i + 1})">${label}</button>`).join("")}</div>`
+    : "";
+
+  pane.innerHTML = `
+    <div class="pane-head">
+      <div class="detail-head-main">
+        <span class="method">${esc(d.method)}</span>
+        <span class="detail-url-inline" title="${esc(d.url)}">${esc(d.url)}</span>
+        ${d.credential ? `<span class="chip cred-chip" title="Authorization credential injected by router">cred: <b class="mono">${esc(d.credential)}</b></span>` : ""}
+      </div>
+      <div class="pane-head-actions">
+        ${btn("Copy cURL", { cls: "sm ghost", attrs: 'data-copy-curl title="Copy curl command with redacted auth placeholder"' })}
+        ${btn("Copy JSON", { cls: "sm ghost", attrs: 'data-copy-json title="Copy full in-memory capture JSON"' })}
+        <button type="button" class="id-btn" data-copy-id title="Copy x-request-id: ${esc(d.id)}">${esc(fmtShortId(d.id))}</button>
+      </div>
+    </div>
+    <div class="pane-scroll"><div class="detail-wrap">
+      ${renderTriageBanner(d, retryAfter)}
+      <div class="wf-card">
+        <div class="wf-bar">${barSegments(p)}</div>
+        <div class="wf-legend">${wfLegend}</div>
+      </div>
+      ${tabsBar}
+      ${tabBody}
+    </div></div>
+  `;
+
+  const scroller = $(".pane-scroll", pane);
+  if (scroller) scroller.scrollTop = nextScroll;
+  renderedDetailSeq = d.seq;
+  renderedDetailTab = state.tab;
+  syncHash();
+
+  $("[data-copy-id]", pane)?.addEventListener("click", (e) => copyText(d.id, "Copied request id", e.currentTarget));
+  $("[data-copy-curl]", pane)?.addEventListener("click", (e) => copyText(buildCurl(d, { useUpstream: false, origin: location.origin }), d.asked?.truncated ? `Copied cURL (body truncated at ${fmtBytes(d.asked.body.length)})` : "Copied cURL", e.currentTarget));
+  $("[data-copy-json]", pane)?.addEventListener("click", (e) => copyText(JSON.stringify(d, null, 2), "Copied capture JSON", e.currentTarget));
+  $("[data-copy-target]", pane)?.addEventListener("click", (e) => copyText(d.sent.url, "Copied target URL", e.currentTarget));
+  $("[data-copy-req]", pane)?.addEventListener("click", (e) => copyText(d.asked.body, "Copied request body", e.currentTarget));
+  $("[data-copy-res]", pane)?.addEventListener("click", (e) => copyText(d.received.body, "Copied response body", e.currentTarget));
+  $$("[data-tab]", pane).forEach((b) => b.addEventListener("click", () => { state.tab = b.dataset.tab; state.userTabChoice = state.tab; renderDetail(); }));
+  $$("[data-toggle-headers]", pane).forEach((b) => b.addEventListener("click", () => { state.headersOpen[b.dataset.toggleHeaders] = !state.headersOpen[b.dataset.toggleHeaders]; renderDetail(); }));
+  $$("[data-toggle-body]", pane).forEach((b) => b.addEventListener("click", () => { state.bodyOpen[b.dataset.toggleBody] = !state.bodyOpen[b.dataset.toggleBody]; renderDetail(); }));
+  $$("[data-sse-mode]", pane).forEach((b) => b.addEventListener("click", () => { state.sseMode = b.dataset.sseMode; state.bodyOpen.response = true; renderDetail(); }));
+  $("[data-toggle-frames-all]", pane)?.addEventListener("click", () => { state.framesAllOpen = !state.framesAllOpen; renderDetail(); });
+  $$("[data-body-mode]", pane).forEach((b) => b.addEventListener("click", () => {
+    const [which, mode] = b.dataset.bodyMode.split(":");
+    if (which === "request") { state.reqBodyMode = mode; state.bodyOpen.request = true; }
+    else { state.resBodyMode = mode; state.bodyOpen.response = true; }
+    renderDetail();
+  }));
+  $$("[data-media-img]", pane).forEach((img) => {
+    const applyDims = () => {
+      if (!img.naturalWidth || !img.naturalHeight) return;
+      const dimsEl = img.closest(".img-card")?.querySelector("[data-img-dims]");
+      if (dimsEl) dimsEl.textContent = `${img.naturalWidth}×${img.naturalHeight} · `;
+      if (img.naturalWidth <= 64 && img.naturalHeight <= 64) img.classList.add("pixelated");
+    };
+    if (img.complete) applyDims(); else img.addEventListener("load", applyDims, { once: true });
+  });
+  $$("[data-lightbox-uri]", pane).forEach((b) => b.addEventListener("click", () => {
+    const img = $("[data-media-img]", b);
+    openImageLightbox({ uri: b.dataset.lightboxUri, mime: b.dataset.lightboxMime, bytes: Number(b.dataset.lightboxBytes || 0), w: img?.naturalWidth || 0, h: img?.naturalHeight || 0 });
+  }));
+}
+
+/* ---- data & polling ---- */
+
+async function selectSeq(seq) {
+  state.pinnedSeq = seq;
+  state.selectedSeq = seq;
+  $$(".hit").forEach((b) => b.setAttribute("aria-selected", String(Number(b.dataset.seq) === seq)));
+  lastListSig = computeListSig(filteredEntries());
+  await loadDetail(seq);
+}
+
+async function loadDetail(seq) {
+  const summary = state.entries.find((e) => e.seq === seq);
+  if (detailCache.has(seq) && !summary?.inFlight && !detailCache.get(seq).inFlight) {
+    state.detail = detailCache.get(seq);
+    renderDetail();
+    return;
+  }
+  state.detailLoading = true;
+  renderDetail();
+  try {
+    const res = await api("inspector-entry", { seq });
+    detailCache.set(seq, res.entry);
+    if (state.selectedSeq === seq) { state.detail = res.entry; state.detailLoading = false; renderDetail(); }
+  } catch (err) {
+    if (state.selectedSeq === seq) { state.detailLoading = false; state.error = err.message; updateHeaderStatus(); renderDetail(); }
+  }
+}
+
+async function refreshList() {
+  try {
+    const res = await api("inspector-list");
+    state.error = "";
+    state.limit = res.limit;
+    state.count = res.count;
+    state.stats = res.stats ?? null;
+    state.entries = res.entries;
+    const valid = new Set(res.entries.map((e) => e.seq));
+    for (const seq of detailCache.keys()) if (!valid.has(seq)) detailCache.delete(seq);
+    if (state.pinnedSeq !== null && !valid.has(state.pinnedSeq)) state.pinnedSeq = null;
+    if (state.selectedSeq !== null && !valid.has(state.selectedSeq)) { state.selectedSeq = null; state.detail = null; }
+    if (pendingHashHit) {
+      const target = res.entries.find((e) => e.id === pendingHashHit || String(e.seq) === pendingHashHit);
+      if (target) { state.selectedSeq = target.seq; state.pinnedSeq = target.seq; loadDetail(target.seq); }
+      pendingHashHit = null;
+    }
+    updateHeaderStatus();
+    renderStage();
+    if (state.selectedSeq !== null && state.detail?.inFlight) loadDetail(state.selectedSeq);
+  } catch (err) {
+    state.error = err.message;
+    updateHeaderStatus();
+  }
+}
+
+async function setLimit(next) {
+  if (!Number.isInteger(next) || next < 0 || next > MAX_LIMIT) {
+    state.error = `window must be an integer between 0 and ${MAX_LIMIT}`;
+    updateHeaderStatus();
+    return;
+  }
+  try {
+    const res = await api("inspector-config", { limit: next });
+    state.error = "";
+    state.limit = res.limit;
+    state.count = res.count;
+    if (state.limit === 0) {
+      state.stats = null; state.entries = []; state.selectedSeq = null; state.pinnedSeq = null; state.detail = null;
+      detailCache.clear(); resetPerHitState(); updateHeaderStatus(); renderStage();
+    } else {
+      await refreshList();
+    }
+    toast(state.limit === 0 ? "Inspector off · buffer cleared" : `Inspector window set to ${state.limit}`);
+    schedulePoll();
+  } catch (err) {
+    state.error = err.message;
+    updateHeaderStatus();
+  }
+}
+
+async function clearHits() {
+  try {
+    const res = await api("inspector-clear");
+    state.error = ""; state.count = res.count; state.entries = [];
+    state.selectedSeq = null; state.pinnedSeq = null; state.detail = null;
+    detailCache.clear(); resetPerHitState(); updateHeaderStatus(); renderStage();
+    toast("Cleared captured hits");
+  } catch (err) {
+    state.error = err.message;
+    updateHeaderStatus();
+  }
+}
+
+function schedulePoll() {
+  clearInterval(pollTimer);
+  pollTimer = null;
+  if (state.live && state.limit > 0) pollTimer = setInterval(() => { if (!document.hidden) refreshList(); }, 1500);
+}
+
+document.addEventListener("keydown", (e) => {
+  if ((e.target instanceof Element && e.target.matches("input, select, textarea")) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key >= "1" && e.key <= String(TABS.length) && state.detail) {
+    const nextTab = TABS[Number(e.key) - 1]?.[0];
+    if (nextTab) { e.preventDefault(); state.tab = nextTab; state.userTabChoice = nextTab; renderDetail(); return; }
+  }
+  const rows = filteredEntries();
+  if (!rows.length) return;
+  const idx = rows.findIndex((r) => r.seq === state.selectedSeq);
+  if (e.key === "ArrowDown" || e.key === "j") {
+    e.preventDefault();
+    const next = rows[Math.min(rows.length - 1, idx + 1)];
+    if (next) { selectSeq(next.seq); $(`.hit[data-seq="${next.seq}"]`)?.scrollIntoView({ block: "nearest" }); }
+  } else if (e.key === "ArrowUp" || e.key === "k") {
+    e.preventDefault();
+    const prev = rows[Math.max(0, idx - 1)];
+    if (prev) { selectSeq(prev.seq); $(`.hit[data-seq="${prev.seq}"]`)?.scrollIntoView({ block: "nearest" }); }
+  }
+});
+
+window.addEventListener("hashchange", () => {
+  const { hit, tab } = readHash();
+  if (tab) { state.tab = tab; state.userTabChoice = tab; }
+  if (hit) {
+    const target = state.entries.find((e) => e.id === hit || String(e.seq) === hit);
+    if (target && target.seq !== state.selectedSeq) { selectSeq(target.seq); return; }
+  }
+  if (state.detail) renderDetail();
+});
+
+renderShell();
+if (state.limit > 0) { refreshList(); schedulePoll(); }
+</script>
+</body>
+</html>

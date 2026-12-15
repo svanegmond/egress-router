@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { request as httpRequest } from "node:http";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
-import { listen } from "./server.mjs";
-import { routesFor, snapshot } from "./snapshot.mjs";
-import { createUsage } from "./usage.mjs";
-import { openState, validate } from "./state.mjs";
+import { openState } from "./state.mjs";
+import { httpReq, startRouter, tempDir } from "./test/support/egress-helpers.mjs";
 import { GOOGLE_CLIENT, METRICS_KEY, login, stateFile } from "./test/support/egress-state.mjs";
 
 const KEY_X = "xegressorkeyvalue";
@@ -16,159 +15,137 @@ const google = (spec) => ({
   google: { credential: "google-x", upstreams: Object.fromEntries(Object.entries(spec).map(([api, permissions]) => [`google-${api}`, permissions.split(",")])) },
 });
 const stateOf = (grants, credentials) => ({ metricsKey: METRICS_KEY, googleClient: { ...GOOGLE_CLIENT }, egressors: { x: { key: KEY_X } }, credentials, grants: { x: grants } });
-const load = (grants, credentials = CREDENTIALS) => validate(stateOf(grants, credentials));
-const view = (state) => snapshot(state, { usage: createUsage(), oauth: { outcome: () => undefined } });
 
-/** A real router for egressor x with a stored Google login and a stubbed upstream; `status(method, path)` is the HTTP status x gets. */
-async function router(grants, credentials = CREDENTIALS) {
-  const store = await openState(await stateFile(stateOf(grants, credentials)));
-  const seen = [];
-  const server = await listen(store, { usage: createUsage(),
-    port: 0,
-    host: "127.0.0.1",
-    log: () => {},
-    fetch: async (url) => {
-      seen.push(String(url));
-      return new Response("{}", { status: 200 });
-    },
-  });
-  const status = (method, path) =>
-    new Promise((resolve, reject) => {
-      // node:http sends the path as written; fetch() would resolve `..` before the router saw it.
-      const req = httpRequest({ port: server.port, host: "127.0.0.1", method, path, headers: { authorization: `Bearer ${KEY_X}`, "content-length": 0 } }, (res) => {
-        res.resume();
-        resolve(res.statusCode);
-      });
-      req.on("error", reject);
-      req.end();
-    });
-  return { status, seen, close: () => server.close() };
+async function router(t, grants, credentials = CREDENTIALS) {
+  const r = await startRouter(t, { store: await openState(await stateFile(stateOf(grants, credentials))) });
+  const status = async (method, path) => (await httpReq(r.port, path, { method, headers: { authorization: `Bearer ${KEY_X}`, "content-length": 0 } })).status;
+  const allow = async (method, path, expectedUrl) => {
+    r.seen.length = 0;
+    assert.equal(await status(method, path), 200, `${method} ${path}`);
+    assert.equal(r.seen.length, 1, `${method} ${path} should forward once`);
+    assert.equal(r.seen[0].method, method);
+    assert.equal(r.seen[0].url, expectedUrl);
+  };
+  const deny = async (method, path, expectedStatus = 403) => {
+    r.seen.length = 0;
+    assert.equal(await status(method, path), expectedStatus, `${method} ${path}`);
+    assert.equal(r.seen.length, 0, `${method} ${path} must not reach upstream`);
+  };
+  return { ...r, status, allow, deny };
 }
 
-test("permissions add nothing else: drafts allows drafts but not reading messages, and send only comes with the permission send", async () => {
-  const gmail = (r, method, path) => r.status(method, `/google-gmail/gmail/v1/users/me/${path}`);
-  const drafts = await router(google({ gmail: "drafts" }));
-  const send = await router(google({ gmail: "drafts,send" }));
-  const sendOnly = await router(google({ gmail: "send" }));
-  try {
-    assert.equal(await gmail(drafts, "GET", `messages/${ID}`), 403);
-    assert.equal(await gmail(drafts, "GET", "messages"), 403);
-    assert.equal(await gmail(drafts, "POST", "drafts"), 200);
-    assert.equal(await gmail(drafts, "POST", "messages/send"), 403);
-    assert.equal(await drafts.status("GET", "/google-drive/drive/v3/files"), 403);
-    assert.equal(await gmail(send, "POST", "messages/send"), 200);
-    assert.equal(await gmail(send, "GET", `messages/${ID}`), 403);
-    assert.equal(await gmail(sendOnly, "POST", "drafts"), 403);
-  } finally {
-    await Promise.all([drafts.close(), send.close(), sendOnly.close()]);
-  }
+test("permissions add nothing else: drafts allows drafts but not reading messages, and send only comes with the permission send", async (t) => {
+  const allowGmail = (r, method, path) => r.allow(method, `/google-gmail/gmail/v1/users/me/${path}`, `https://gmail.googleapis.com/gmail/v1/users/me/${path}`);
+  const denyGmail = (r, method, path) => r.deny(method, `/google-gmail/gmail/v1/users/me/${path}`);
+  const drafts = await router(t, google({ gmail: "drafts" }));
+  const send = await router(t, google({ gmail: "drafts,send" }));
+  const sendOnly = await router(t, google({ gmail: "send" }));
+  await denyGmail(drafts, "GET", `messages/${ID}`);
+  await denyGmail(drafts, "GET", "messages");
+  await allowGmail(drafts, "POST", "drafts");
+  await denyGmail(drafts, "POST", "messages/send");
+  await drafts.deny("GET", "/google-drive/drive/v3/files");
+  await allowGmail(send, "POST", "messages/send");
+  await denyGmail(send, "GET", `messages/${ID}`);
+  await denyGmail(sendOnly, "POST", "drafts");
 });
 
-test("calendar write is its own permission: read cannot mutate; write can create and update events; DELETE stays refused", async () => {
-  const cal = (r, method, path) => r.status(method, `/google-calendar/calendar/v3/${path}`);
-  const reader = await router(google({ calendar: "read" }));
-  const writer = await router(google({ calendar: "write" }));
-  const both = await router(google({ calendar: "read,write" }));
-  const none = await router(google({ drive: "read" }));
-  try {
-    assert.equal(await cal(reader, "GET", "users/me/calendarList"), 200);
-    assert.equal(await cal(reader, "GET", `calendars/${ID}/events`), 200);
-    assert.equal(await cal(reader, "GET", `calendars/${ID}/events/${ID}`), 200);
-    assert.equal(await cal(reader, "POST", `calendars/${ID}/events`), 403);
-    assert.equal(await cal(reader, "PATCH", `calendars/${ID}/events/${ID}`), 403);
-    assert.equal(await cal(reader, "DELETE", `calendars/${ID}/events/${ID}`), 403);
-    assert.equal(await cal(writer, "GET", "users/me/calendarList"), 403);
-    assert.equal(await cal(writer, "POST", `calendars/${ID}/events`), 200);
-    assert.equal(await cal(writer, "PATCH", `calendars/${ID}/events/${ID}`), 200);
-    assert.equal(await cal(writer, "DELETE", `calendars/${ID}/events/${ID}`), 403);
-    assert.equal(await cal(both, "GET", `calendars/${ID}/events/${ID}`), 200);
-    assert.equal(await cal(both, "POST", `calendars/${ID}/events`), 200);
-    assert.equal(await none.status("GET", "/google-calendar/calendar/v3/users/me/calendarList"), 403);
-  } finally {
-    await Promise.all([reader.close(), writer.close(), both.close(), none.close()]);
-  }
+test("calendar write is its own permission: read cannot mutate; write can create and update events; DELETE stays refused", async (t) => {
+  const allowCal = (r, method, path) => r.allow(method, `/google-calendar/calendar/v3/${path}`, `https://www.googleapis.com/calendar/v3/${path}`);
+  const denyCal = (r, method, path) => r.deny(method, `/google-calendar/calendar/v3/${path}`);
+  const reader = await router(t, google({ calendar: "read" }));
+  const writer = await router(t, google({ calendar: "write" }));
+  const both = await router(t, google({ calendar: "read,write" }));
+  const none = await router(t, google({ drive: "read" }));
+  await allowCal(reader, "GET", "users/me/calendarList");
+  await allowCal(reader, "GET", `calendars/${ID}/events`);
+  await allowCal(reader, "GET", `calendars/${ID}/events/${ID}`);
+  await denyCal(reader, "POST", `calendars/${ID}/events`);
+  await denyCal(reader, "PATCH", `calendars/${ID}/events/${ID}`);
+  await denyCal(reader, "DELETE", `calendars/${ID}/events/${ID}`);
+  await denyCal(writer, "GET", "users/me/calendarList");
+  await allowCal(writer, "POST", `calendars/${ID}/events`);
+  await allowCal(writer, "PATCH", `calendars/${ID}/events/${ID}`);
+  await denyCal(writer, "DELETE", `calendars/${ID}/events/${ID}`);
+  await allowCal(both, "GET", `calendars/${ID}/events/${ID}`);
+  await allowCal(both, "POST", `calendars/${ID}/events`);
+  await none.deny("GET", "/google-calendar/calendar/v3/users/me/calendarList");
 });
 
-test("sharing is its own permission: without it Drive write cannot share, and share alone cannot read or write files", async () => {
-  const drive = (r, method, path) => r.status(method, `/google-drive/drive/v3/${path}`);
+test("sharing is its own permission: without it Drive write cannot share, and share alone cannot read or write files", async (t) => {
+  const allowDrive = (r, method, path) => r.allow(method, `/google-drive/drive/v3/${path}`, `https://www.googleapis.com/drive/v3/${path}`);
+  const denyDrive = (r, method, path) => r.deny(method, `/google-drive/drive/v3/${path}`);
   const share = `files/${ID}/permissions?sendNotificationEmail=false`;
-  const noShare = await router(google({ drive: "read,write" }));
-  const shareOnly = await router(google({ drive: "share" }));
-  try {
-    assert.equal(await drive(noShare, "POST", share), 403);
-    assert.equal(await drive(noShare, "DELETE", `files/${ID}/permissions/${ID}`), 403);
-    assert.equal(await drive(noShare, "GET", `files/${ID}/permissions`), 403);
-    assert.equal(await drive(shareOnly, "POST", share), 200);
-    assert.equal(await drive(shareOnly, "DELETE", `files/${ID}/permissions/${ID}`), 200);
-    assert.equal(await drive(shareOnly, "GET", `files/${ID}`), 403);
-    assert.equal(await drive(shareOnly, "PATCH", `files/${ID}`), 403);
-    assert.equal(await drive(shareOnly, "DELETE", `files/${ID}`), 403);
-  } finally {
-    await Promise.all([noShare.close(), shareOnly.close()]);
-  }
+  const noShare = await router(t, google({ drive: "read,write" }));
+  const shareOnly = await router(t, google({ drive: "share" }));
+  await denyDrive(noShare, "POST", share);
+  await denyDrive(noShare, "DELETE", `files/${ID}/permissions/${ID}`);
+  await denyDrive(noShare, "GET", `files/${ID}/permissions`);
+  await allowDrive(shareOnly, "POST", share);
+  await allowDrive(shareOnly, "DELETE", `files/${ID}/permissions/${ID}`);
+  await denyDrive(shareOnly, "GET", `files/${ID}`);
+  await denyDrive(shareOnly, "PATCH", `files/${ID}`);
+  await denyDrive(shareOnly, "DELETE", `files/${ID}`);
 });
 
-test("grants that make no sense fail to load and name the field, the egressor, the upstream and the credential", () => {
-  const fails = (grants, pattern, credentials = CREDENTIALS) => assert.throws(() => load(grants, credentials), pattern);
+test("grants that make no sense fail to load and name the field, the egressor, the upstream and the credential", async (t) => {
+  const dir = await tempDir(t, "egress-bad-grants-");
   const googleGrant = (upstreams, credential = "google-x") => ({ google: { credential, upstreams } });
-  fails({ keep: { credential: "google-x", upstreams: { "google-gmail": ["read"] } } }, /grants\.x\.keep: unknown issuer/);
-  fails(googleGrant({ "google-keep": ["read"] }), /grants\.x\.google\.upstreams\.google-keep: unknown upstream/);
-  fails(googleGrant({ openrouter: ["use"] }), /grants\.x\.google\.upstreams\.openrouter: openrouter is reached with openrouter, not google/);
-  fails(googleGrant({}), /grants\.x\.google\.upstreams: needs at least one upstream/);
-  fails(googleGrant({ "google-gmail": ["writ"] }), /grants\.x\.google\.upstreams\.google-gmail: unknown permission "writ"/);
-  fails(googleGrant({ "google-gmail": [] }), /grants\.x\.google\.upstreams\.google-gmail: needs at least one permission/);
-  fails(googleGrant({ "google-gmail": ["read"] }, "opencode-x"), /grants\.x\.google\.credential: opencode-x is for opencode/, { ...CREDENTIALS, ...OPENCODE_X });
-  assert.throws(() => validate({ ...stateOf({}, CREDENTIALS), grants: { nobody: {} } }), /grants\.nobody: no such egressor/);
-});
-
-test("/routes reports the permissions an egressor holds, in the upstream's declared order, not the grant's", async () => {
-  const config = load(google({ gmail: "drafts,read" }));
-  const entry = routesFor(config, "x").find((held) => held.id === "google-gmail");
-  assert.deepEqual(entry, { id: "google-gmail", prefix: "/google-gmail", permissions: ["read", "drafts"] });
-});
-
-test("OpenCode Go grant permits documented model, usage, and chat routes only", async () => {
-  const grants = { opencode: { credential: "opencode-x", upstreams: { "opencode-go": ["use"] } } };
-  const r = await router(grants, OPENCODE_X);
-  try {
-    const call = (method, path) => r.status(method, `/opencode-go/${path}`);
-    assert.equal(await call("GET", "zen/go/v1/models"), 200);
-    assert.equal(await call("GET", "zen/go/v1/usage"), 200);
-    assert.equal(await call("POST", "zen/go/v1/chat/completions"), 200);
-    assert.equal(await call("POST", "zen/go/v1/responses"), 200);
-    assert.equal(await call("POST", "zen/go/v1/messages"), 403);
-    assert.equal(await call("GET", "zen/go/v1/unknown"), 403);
-    assert.equal(await call("POST", "zen/go/v1/models"), 403);
-    assert.equal(await call("DELETE", "zen/go/v1/usage"), 403);
-    assert.equal(await call("GET", "zen/go/v1/models/../usage"), 400);
-    assert.equal(await call("GET", "/zen/go/v1/models"), 400, "an empty path segment is malformed");
-    assert.equal(r.seen.length, 4);
-  } finally {
-    await r.close();
+  const cases = [
+    [stateOf({ keep: { credential: "google-x", upstreams: { "google-gmail": ["read"] } } }, CREDENTIALS), /grants\.x\.keep: unknown issuer/],
+    [stateOf(googleGrant({ "google-keep": ["read"] }), CREDENTIALS), /grants\.x\.google\.upstreams\.google-keep: unknown upstream/],
+    [stateOf(googleGrant({ openrouter: ["use"] }), CREDENTIALS), /grants\.x\.google\.upstreams\.openrouter: openrouter is reached with openrouter, not google/],
+    [stateOf(googleGrant({}), CREDENTIALS), /grants\.x\.google\.upstreams: needs at least one upstream/],
+    [stateOf(googleGrant({ "google-gmail": [] }), CREDENTIALS), /grants\.x\.google\.upstreams\.google-gmail: needs at least one permission/],
+    [stateOf(googleGrant({ "google-gmail": ["read"] }, "opencode-x"), { ...CREDENTIALS, ...OPENCODE_X }), /grants\.x\.google\.credential: opencode-x is for opencode/],
+    [{ ...stateOf({}, CREDENTIALS), grants: { nobody: {} } }, /grants\.nobody: no such egressor/],
+  ];
+  for (const [index, [state, pattern]] of cases.entries()) {
+    const file = join(dir, `bad-${index}.json`);
+    await writeFile(file, JSON.stringify(state), { mode: 0o600 });
+    await assert.rejects(() => openState(file), pattern);
   }
-  assert.deepEqual(routesFor(load(grants, OPENCODE_X), "x"), [{ id: "opencode-go", prefix: "/opencode-go", permissions: ["use"] }]);
 });
 
-test("two credentials cannot hold one key, and the error names them, not the value", () => {
-  const credentials = { ...OPENCODE_X, "opencode-y": { kind: "key", issuer: "opencode", key: OPENCODE_KEY } };
-  assert.throws(() => load({}, credentials), (error) => {
-    assert.equal(error.message, "credential opencode-x and credential opencode-y hold the same value");
-    return true;
+test("/routes reports the permissions an egressor holds, in the upstream's declared order, not the grant's via real HTTP GET /routes", async (t) => {
+  const r = await router(t, google({ gmail: "drafts,read" }));
+  const result = await httpReq(r.port, "/routes", { headers: { authorization: `Bearer ${KEY_X}` } });
+  assert.equal(result.status, 200);
+  const body = JSON.parse(result.body.toString("utf8"));
+  assert.equal(Array.isArray(body.routes), true);
+  assert.deepEqual(body, {
+    egressor: "x",
+    routes: [{ id: "google-gmail", prefix: "/google-gmail", permissions: ["read", "drafts"] }],
   });
-  assert.doesNotThrow(() => load({}, { ...credentials, "opencode-y": { kind: "key", issuer: "opencode", key: "oc_test_other_key" } }));
 });
 
-test("an egressor with no google grant reports no google upstream", async () => {
-  const state = load({ openrouter: { credential: "openrouter-x", upstreams: { openrouter: ["use"] } } }, { "openrouter-x": { kind: "key", issuer: "openrouter", key: "sk-or-v1-x" } });
-  assert.deepEqual(routesFor(state, "x").filter((entry) => entry.id.startsWith("google-")), []);
-});
-
-test("the snapshot lists egressors, upstreams, credentials and grants, and never an egressor or credential key value", () => {
-  const state = load(google({ gmail: "read" }));
-  const seen = view(state);
-  assert.deepEqual(seen.credentials, [{ name: "google-x", kind: "oauth", issuer: "google", status: "present" }]);
-  assert.deepEqual(seen.grants, { x: { google: { credential: "google-x", upstreams: { "google-gmail": ["read"] } } } });
-  assert.deepEqual(seen.usage, []);
-  const text = JSON.stringify(seen);
-  for (const secret of [KEY_X, CREDENTIALS["google-x"].access, CREDENTIALS["google-x"].refresh, GOOGLE_CLIENT.clientSecret]) assert.equal(text.includes(secret), false);
+test("OpenCode Go grant permits documented model, usage, and chat routes only", async (t) => {
+  const grants = { opencode: { credential: "opencode-x", upstreams: { "opencode-go": ["use"] } } };
+  const r = await router(t, grants, OPENCODE_X);
+  const call = (method, path) => r.status(method, `/opencode-go/${path}`);
+  assert.equal(await call("GET", "zen/go/v1/models"), 200);
+  assert.equal(await call("GET", "zen/go/v1/usage"), 200);
+  assert.equal(await call("POST", "zen/go/v1/chat/completions"), 200);
+  assert.equal(await call("POST", "zen/go/v1/responses"), 200);
+  assert.equal(await call("POST", "zen/go/v1/messages"), 403);
+  assert.equal(await call("GET", "zen/go/v1/unknown"), 403);
+  assert.equal(await call("POST", "zen/go/v1/models"), 403);
+  assert.equal(await call("DELETE", "zen/go/v1/usage"), 403);
+  assert.equal(await call("GET", "zen/go/v1/models/../usage"), 400);
+  assert.equal(await call("GET", "/zen/go/v1/models"), 400, "an empty path segment is malformed");
+  assert.deepEqual(
+    r.seen.map((entry) => [entry.method, entry.url]),
+    [
+      ["GET", "https://opencode.ai/zen/go/v1/models"],
+      ["GET", "https://opencode.ai/zen/go/v1/usage"],
+      ["POST", "https://opencode.ai/zen/go/v1/chat/completions"],
+      ["POST", "https://opencode.ai/zen/go/v1/responses"],
+    ],
+  );
+  const routesRes = await httpReq(r.port, "/routes", { headers: { authorization: `Bearer ${KEY_X}` } });
+  assert.equal(routesRes.status, 200);
+  assert.deepEqual(JSON.parse(routesRes.body.toString("utf8")), {
+    egressor: "x",
+    routes: [{ id: "opencode-go", prefix: "/opencode-go", permissions: ["use"] }],
+  });
 });

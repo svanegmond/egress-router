@@ -118,12 +118,53 @@ function quota(credential) {
   }).join("")}</div>`;
 }
 
+/** Health readings that leave the subscription windows out, for views that draw no quota gauges of their own or draw them beside the reading. */
+const WITHOUT_QUOTA = { quota: false };
+
 /** Usage rows within the last `days` of the router's local days, summed. */
 function usageOver(days, keep = () => true) {
   const back = (day) => (Date.parse(`${S.today}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000;
   const rows = S.usage.filter((row) => back(row.day) < days && keep(row));
   const sum = (field) => rows.reduce((total, row) => total + row[field], 0);
   return { input: sum("input"), cached: sum("cached"), credit: sum("credit"), byok: sum("byok") };
+}
+
+/** Named models in the last `days`, summed per (model, upstream); the empty model bucket stays out. */
+function modelBreakdown(days) {
+  const back = (day) => (Date.parse(`${S.today}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000;
+  const rows = S.usage.filter((row) => back(row.day) < days && row.model);
+  const table = new Map();
+  for (const row of rows) {
+    const key = `${row.model}\0${row.upstream}`;
+    const entry = table.get(key) ?? { model: row.model, upstream: row.upstream, input: 0, cached: 0, credit: 0, byok: 0 };
+    table.set(key, entry);
+    for (const field of ["input", "cached", "credit", "byok"]) entry[field] += row[field];
+  }
+  return [...table.values()].sort((a, b) => b.credit - a.credit || a.model.localeCompare(b.model) || a.upstream.localeCompare(b.upstream));
+}
+
+/** Per egressor over the last `days`, one row for every egressor (zeros when it sent nothing). */
+function egressorBreakdown(days) {
+  return S.egressors.map(({ id }) => ({ egressor: id, ...usageOver(days, (row) => row.egressor === id) }));
+}
+
+/** Credit and BYOK spend for each of the last `hours` router hours, ending with the current one, oldest first; an hour with no rows is zeros. An hour with no rows is zero, so it draws on the baseline; a day older than thirty days is summed into one row (hour null) that no hourly key matches. */
+function hourlySpend(hours) {
+  const byHour = new Map();
+  for (const row of S.usage) {
+    const key = `${row.day}:${row.hour}`;
+    const total = byHour.get(key) ?? { credit: 0, byok: 0 };
+    byHour.set(key, total);
+    total.credit += row.credit;
+    total.byok += row.byok;
+  }
+  const last = Date.parse(`${S.today}T00:00:00Z`) / 3_600_000 + S.hour;
+  return Array.from({ length: hours }, (_, i) => {
+    const at = new Date((last - (hours - 1 - i)) * 3_600_000);
+    const day = at.toISOString().slice(0, 10);
+    const hour = at.getUTCHours();
+    return { day, hour, ...(byHour.get(`${day}:${hour}`) ?? { credit: 0, byok: 0 }) };
+  });
 }
 
 const fmt = {
@@ -147,6 +188,55 @@ function ago(iso) {
   return new Date(iso).toLocaleDateString("en-CA", { month: "short", day: "numeric" });
 }
 
+/* ---- sortable tables ---- */
+/** A header cell that sorts its column: `col` names the cells carrying the column's value in `data-v`; `first` is the direction of the first click (numbers: "desc"). */
+const sortHead = (col, label, { cls = "", first = "asc" } = {}) =>
+  `<th class="${cls}" data-sort="${esc(col)}" data-first="${first}" aria-sort="none"><button type="button" class="sort">${label}<span class="arrow" aria-hidden="true"></span></button></th>`;
+
+/**
+ * Click-to-sort for the tables inside `root`. A row is a `tr[data-row]`; its cells with `data-col` carry the value to sort by in
+ * `data-v` (a number sorts as a number, anything else as text). The chosen column and direction live in sessionStorage under
+ * `key`, so a redraw or a reload keeps them; with no choice the rows stay in the order they were drawn. Returns `apply`, which
+ * sorts again (after a value changed).
+ */
+function sortable(root, key) {
+  const saved = JSON.parse(sessionStorage.getItem(key) ?? "null");
+  const state = saved ?? { col: null, dir: "asc" };
+  const value = (tr, col) => {
+    const raw = $(`[data-col="${col}"]`, tr)?.dataset.v ?? "";
+    return raw !== "" && !Number.isNaN(Number(raw)) ? Number(raw) : raw;
+  };
+  const apply = () => {
+    $$("table", root).forEach((table) => {
+      const body = $("tbody", table);
+      const rows = $$("tr[data-row]", body);
+      rows.forEach((tr, i) => (tr.dataset.at ??= i));
+      const order = state.col === null
+        ? rows.toSorted((a, b) => a.dataset.at - b.dataset.at)
+        : rows.toSorted((a, b) => {
+            const [x, y] = [value(a, state.col), value(b, state.col)];
+            const cmp = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y));
+            return (state.dir === "asc" ? cmp : -cmp) || a.dataset.at - b.dataset.at;
+          });
+      order.forEach((tr) => body.insertBefore(tr, $("tr:not([data-row])", body)));
+      $$("th[data-sort]", table).forEach((th) => {
+        const on = th.dataset.sort === state.col;
+        th.setAttribute("aria-sort", on ? (state.dir === "asc" ? "ascending" : "descending") : "none");
+        $(".arrow", th).textContent = on ? (state.dir === "asc" ? "▲" : "▼") : "";
+      });
+    });
+  };
+  $$("th[data-sort] button", root).forEach((button) => button.addEventListener("click", () => {
+    const col = button.closest("th").dataset.sort;
+    state.dir = state.col === col ? (state.dir === "asc" ? "desc" : "asc") : button.closest("th").dataset.first;
+    state.col = col;
+    sessionStorage.setItem(key, JSON.stringify(state));
+    apply();
+  }));
+  apply();
+  return apply;
+}
+
 const ICONS = {
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
@@ -164,16 +254,23 @@ const iconBtn = (name, label, { cls = "", attrs = "" } = {}) => `<button type="b
 
 /* ---- chrome ---- */
 const NAV = [
+  ["usage", "usage.html", "Usage"],
   ["access", "access.html", "Access"],
   ["credentials", "credentials.html", "Credentials"],
+  ["inspector", "inspector.html", "Inspector"],
   ["settings", "settings.html", "Settings"],
 ];
 
 function mountChrome(page, title) {
   document.title = `${title} · egress router`;
+  if (!$('link[rel="icon"]')) {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#f0668c"/><path d="M4 12h10m-4-6 6 6-6 6m10-14v16" fill="none" stroke="#1a0b12" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    document.head.insertAdjacentHTML("beforeend", `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,${encodeURIComponent(svg)}">`);
+  }
   const attention = S.credentials.some((c) => health(c).tone === "danger");
+  const recording = (S.inspector?.limit ?? 0) > 0;
   const nav = NAV.map(([key, href, label]) =>
-    `<a href="${href}"${key === page ? ' aria-current="page"' : ""}>${label}${key === "credentials" && attention ? '<span class="alert-dot" title="a credential cannot serve"></span>' : ""}</a>`).join("");
+    `<a href="${href}"${key === page ? ' aria-current="page"' : ""}>${label}${key === "credentials" && attention ? '<span class="alert-dot" title="a credential cannot serve"></span>' : ""}${key === "inspector" && recording ? `<span class="rec-dot" title="inspector recording (window ${S.inspector.limit})"></span>` : ""}</a>`).join("");
   document.body.insertAdjacentHTML("afterbegin", `<header class="bar">
       <div class="brand"><span class="logo"><svg viewBox="0 0 24 24"><path d="M4 12h10"/><path d="m10 6 6 6-6 6"/><path d="M20 4v16"/></svg></span><b>egress router</b></div>
       <nav class="nav" aria-label="Console">${nav}</nav></header>`);
@@ -252,8 +349,8 @@ function openMenu(anchor, items) {
 }
 
 /** Shows a key once, with a selection copy (the console is served over plain http, where browsers withhold navigator.clipboard). */
-function showKeyOnce(title, key) {
-  const m = openModal(`<h2 id="modal-title" class="mono">${esc(title)}</h2><p class="dim">The key is shown once. Give it to the egressor now.</p><div class="key-once" tabindex="0">${esc(key)}</div>
+function showKeyOnce(title, key, warning = "") {
+  const m = openModal(`<h2 id="modal-title" class="mono">${esc(title)}</h2>${warning ? `<p class="err" role="alert">${esc(warning)}</p>` : ""}<p class="dim">The key is shown once. Give it to the egressor now.</p><div class="key-once" tabindex="0">${esc(key)}</div>
     <div class="actions"><button type="button" class="btn" data-copy>Copy</button><button type="button" class="btn primary" data-done>Done</button></div>`);
   $("[data-copy]", m).addEventListener("click", () => {
     const range = document.createRange();

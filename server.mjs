@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -6,6 +7,7 @@ import { dirname, join } from "node:path";
 import { authenticate, secretsEqual } from "./auth.mjs";
 import { createConsole } from "./console.mjs";
 import { forward } from "./forward.mjs";
+import { createInspector } from "./inspector.mjs";
 import { credentialSource, reason, tokenOf } from "./credentials.mjs";
 import { errorCode } from "./kit.mjs";
 import { authorize, target } from "./request.mjs";
@@ -18,32 +20,22 @@ import { openUsage } from "./usage.mjs";
 import { tap } from "./usage-tap.mjs";
 
 const IDLE_MS = 600_000;
+const IGNORED_INSPECTOR_PATHS = new Set(["/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"]);
 
-function headerValue(value) {
-  if (Array.isArray(value)) return value.join(", ");
-  if (typeof value === "string") return value;
-  return undefined;
-}
+const headerValue = (value) => (Array.isArray(value) ? value.join(", ") : typeof value === "string" ? value : undefined);
 
-function headerBag(headers) {
-  return {
-    authorization: headerValue(headers.authorization),
-    xApiKey: headerValue(headers["x-api-key"]),
-  };
+const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function requestId(headers) {
+  const presented = headerValue(headers["x-request-id"]);
+  return presented && REQUEST_ID_RE.test(presented) ? presented : randomUUID();
 }
 
 function logLine(log, entry) {
   log(JSON.stringify({ ts: new Date().toISOString(), ...entry }));
 }
 
-const elapsedMs = (started) => Number(process.hrtime.bigint() - started) / 1e6;
 const elapsedSec = (started) => Number(process.hrtime.bigint() - started) / 1e9;
-
-/** `note(entry)` logs one JSON line and updates the request counter and latency histogram. Labels stay bounded. */
-function recordRequest(metrics, seconds, entry) {
-  metrics.requests.inc({ egressor: entry.egressor ?? "none", upstream: entry.upstream ?? "none", outcome: entry.outcome, status: String(entry.status) });
-  metrics.latency.observe({ upstream: entry.upstream ?? "none" }, seconds);
-}
 
 function buildMetrics(store, usage) {
   const inflight = new Map();
@@ -84,36 +76,43 @@ function buildMetrics(store, usage) {
   return metrics;
 }
 
-function writeText(res, status, reason) {
-  const body = `${reason}\n`;
-  const headers = {
-    "content-type": "text/plain",
+function writeReply(res, status, type, body, id, extra) {
+  res.writeHead(status, {
+    "content-type": type,
     "content-length": Buffer.byteLength(body),
-  };
-  if (status === 407) headers["proxy-authenticate"] = 'Bearer realm="egress"';
-  res.writeHead(status, headers);
+    ...extra,
+    ...(id !== undefined && { "x-request-id": id }),
+  });
   res.end(body);
 }
 
-function writeSocket(socket, status, reason) {
-  if (socket.destroyed || !socket.writable) return;
-  const body = `${reason}\n`;
-  const lines = [
-    `HTTP/1.1 ${status} ${reason}`,
-    "Content-Type: text/plain",
-    `Content-Length: ${Buffer.byteLength(body)}`,
-  ];
-  lines.push("Connection: close", "", "");
-  socket.end(lines.join("\r\n") + body);
+function writeText(res, status, reason, id) {
+  writeReply(res, status, "text/plain", `${reason}\n`, id, status === 407 ? { "proxy-authenticate": 'Bearer realm="egress"' } : undefined);
 }
 
-/** Pipes the reply to the client; optional onUsage / onFirstByte / onEnd (once). */
-function pipeWeb(body, res, { onUsage, onFirstByte, onEnd } = {}) {
+function endError(res, status, reason, id) {
+  if (!res.headersSent) writeText(res, status, reason, id);
+  else res.destroy();
+}
+
+/** What an audited upstream's log line adds: the method and the path without its query. */
+const requestShape = (req) => ({ method: req.method, path: (req.url ?? "").split("?", 1)[0] });
+
+function reject(req, res, note, status, message, { id, egressor, denyReason, ...rest }, hit) {
+  req.resume();
+  note({ id, egressor, via: "origin", ...rest, status });
+  if (denyReason) hit?.setDenyReason(denyReason);
+  hit?.finish();
+  writeText(res, status, message, id);
+}
+
+/** Pipes the reply to the client; `onUsage` is optional and `onFirstByte` / `onEnd` run at most once. */
+function pipeWeb(body, res, { onUsage, onFirstByte, onChunk, onEnd }) {
   let ended = false;
   const finish = () => {
     if (ended) return;
     ended = true;
-    onEnd?.();
+    onEnd();
   };
   if (!body) {
     onUsage?.(null);
@@ -122,12 +121,8 @@ function pipeWeb(body, res, { onUsage, onFirstByte, onEnd } = {}) {
     return;
   }
   const stream = Readable.fromWeb(body);
-  let first = true;
-  stream.on("data", () => {
-    if (!first) return;
-    first = false;
-    onFirstByte?.();
-  });
+  stream.once("data", onFirstByte);
+  if (onChunk) stream.on("data", onChunk);
   stream.on("error", () => {
     finish();
     res.destroy();
@@ -154,39 +149,28 @@ function tapped(req, decision, response) {
   );
 }
 
-function writeJson(res, status, value) {
-  const body = `${JSON.stringify(value)}\n`;
-  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
-  res.end(body);
-}
-
-async function onForward(req, res, egressor, decision, { store, values, fetchImpl, note, usage, metrics }) {
+async function onForward(req, res, egressor, decision, { store, values, fetchImpl, note, log, usage, metrics, id, hit }) {
   const upstream = decision.upstream.id;
+  hit?.setContext({ egressor, upstream, credential: decision.credential });
   if (store.get().credentials[decision.credential]?.kind === "oauth" && req.headers.upgrade !== undefined) {
-    req.resume();
-    note({ egressor, via: "origin", upstream, outcome: "no-upgrade", status: 501 });
-    writeText(res, 501, "Upgrade not supported");
-    return;
+    return reject(req, res, note, 501, "Upgrade not supported", { id, egressor, upstream, outcome: "no-upgrade" }, hit);
   }
   const credentialStarted = process.hrtime.bigint();
   let value;
   try {
     value = await values.value(decision.credential);
   } catch (err) {
-    metrics.phases.observe({ upstream, phase: "credential" }, elapsedSec(credentialStarted));
-    req.resume();
-    note({
+    const credentialSec = elapsedSec(credentialStarted);
+    metrics.phases.observe({ upstream, phase: "credential" }, credentialSec);
+    return reject(req, res, note, 503, "Credential unavailable", {
+      id,
       egressor,
-      via: "origin",
       upstream,
       credential: decision.credential,
       outcome: "no-credential",
-      status: 503,
-      ms_credential: Math.round(elapsedMs(credentialStarted)),
+      ms_credential: Math.round(credentialSec * 1e3),
       error: reason(err),
-    });
-    writeText(res, 503, "Credential unavailable");
-    return;
+    }, hit);
   }
   const credentialSec = elapsedSec(credentialStarted);
   metrics.inflight.inc(upstream);
@@ -197,98 +181,110 @@ async function onForward(req, res, egressor, decision, { store, values, fetchImp
     metrics.inflight.dec(upstream);
   };
   const upstreamStarted = process.hrtime.bigint();
-  try {
-    const response = await forward(target(decision, value), { method: req.method ?? "GET", headers: req.headers, body: req }, fetchImpl);
-    const headersAt = process.hrtime.bigint();
+  const finishUpstream = (status, error) => {
     const upstreamSec = elapsedSec(upstreamStarted);
     metrics.phases.observe({ upstream, phase: "credential" }, credentialSec);
     metrics.phases.observe({ upstream, phase: "upstream" }, upstreamSec);
     note({
+      id,
       egressor,
       via: "origin",
       upstream,
       outcome: "forward",
-      status: response.status,
+      status,
       ms_credential: Math.round(credentialSec * 1e3),
       ms_upstream: Math.round(upstreamSec * 1e3),
+      ...(decision.upstream.audit && requestShape(req)),
+      ...(error && { error }),
     });
+  };
+  try {
+    const inspectForward = hit ? { onSent: (info) => hit.setSent(info), onRequestChunk: (chunk) => hit.onRequestChunk(chunk) } : undefined;
+    const response = await forward(target(decision, value), { method: req.method ?? "GET", headers: req.headers, body: req }, fetchImpl, inspectForward);
+    const headersAt = process.hrtime.bigint();
+    finishUpstream(response.status);
     // A reply to a token since replaced, refreshed or deleted says nothing about the credential as it is now.
+    const headroom = decision.upstream.headroom?.(response.headers) ?? {};
+    hit?.setResponse({ status: response.status, headers: response.headers, headroom });
     const held = store.get().credentials[decision.credential];
-    if (held && tokenOf(held) === value.token) usage.reply(decision.credential, response.status, decision.upstream.headroom?.(response.headers) ?? {});
+    if (held && tokenOf(held) === value.token) usage.reply(decision.credential, response.status, headroom);
     const onUsage = tapped(req, decision, response)
       ? (result) => {
           if (result === null) {
             metrics.usageUnknown.inc({ upstream });
+            logLine(log, { id, egressor, upstream, outcome: "usage", usage: "unknown" });
             return;
           }
+          hit?.setUsage(result);
           usage.record(egressor, upstream, result);
           for (const direction of ["input", "cached", "output"]) metrics.tokens.inc({ egressor, upstream, direction }, result[direction]);
           for (const kind of ["credit", "byok"]) if (result[kind] > 0) metrics.cost.inc({ egressor, upstream, kind }, result[kind]);
           if (result.allowance > 0) metrics.allowance.inc({ egressor, upstream }, result.allowance);
+          logLine(log, {
+            id,
+            egressor,
+            upstream,
+            outcome: "usage",
+            model: result.model,
+            input: result.input,
+            cached: result.cached,
+            output: result.output,
+            credit: result.credit,
+            byok: result.byok,
+            allowance: result.allowance,
+          });
         }
       : undefined;
     if (res.destroyed) {
       onUsage?.(null);
       release();
+      hit?.finish("aborted");
       return;
     }
-    res.writeHead(response.status, response.headers);
+    res.writeHead(response.status, { ...response.headers, "x-request-id": id });
     pipeWeb(response.body, res, {
       onUsage,
-      onFirstByte: () => metrics.phases.observe({ upstream, phase: "ttft" }, elapsedSec(headersAt)),
-      onEnd: release,
+      onFirstByte: () => {
+        const ttftSec = elapsedSec(headersAt);
+        metrics.phases.observe({ upstream, phase: "ttft" }, ttftSec);
+        hit?.onFirstByte(ttftSec);
+      },
+      onChunk: hit ? (chunk) => hit.onResponseChunk(chunk) : undefined,
+      onEnd: () => {
+        release();
+        hit?.finish();
+      },
     });
   } catch (err) {
-    const upstreamSec = elapsedSec(upstreamStarted);
-    metrics.phases.observe({ upstream, phase: "credential" }, credentialSec);
-    metrics.phases.observe({ upstream, phase: "upstream" }, upstreamSec);
-    note({
-      egressor,
-      via: "origin",
-      upstream,
-      outcome: "forward",
-      status: 502,
-      ms_credential: Math.round(credentialSec * 1e3),
-      ms_upstream: Math.round(upstreamSec * 1e3),
-      error: errorCode(err),
-    });
+    finishUpstream(502, errorCode(err));
     release();
-    if (!res.headersSent) writeText(res, 502, "Bad Gateway");
-    else res.destroy();
+    hit?.finish(errorCode(err));
+    endError(res, 502, "Bad Gateway", id);
   }
 }
 
 async function onOrigin(req, res, context) {
-  const { store, metrics, note, usage, oauth } = context;
+  const { store, note, id, hit } = context;
   const state = store.get();
   req.on("error", () => {});
   res.on("error", () => {});
-  const egressor = authenticate(headerBag(req.headers), state.egressors);
-  if (!egressor) {
-    req.resume();
-    note({ egressor: null, via: "origin", outcome: "unauthenticated", status: 407 });
-    writeText(res, 407, "Proxy Authentication Required");
-    return;
-  }
+  const egressor = authenticate({ authorization: headerValue(req.headers.authorization), xApiKey: headerValue(req.headers["x-api-key"]) }, state.egressors);
+  if (!egressor) return reject(req, res, note, 407, "Proxy Authentication Required", { id, egressor: null, outcome: "unauthenticated" }, hit);
   if (req.method === "GET" && req.url === "/routes") {
     req.resume();
     const routes = routesFor(state, egressor);
-    note({ egressor, via: "origin", upstream: "none", outcome: "list", status: 200 });
-    writeJson(res, 200, { egressor, routes });
+    const payload = `${JSON.stringify({ egressor, routes })}\n`;
+    note({ id, egressor, via: "origin", upstream: "none", outcome: "list", status: 200 });
+    hit?.setResponse({ status: 200, headers: { "content-type": "application/json" } });
+    hit?.onResponseChunk(Buffer.from(payload));
+    hit?.finish();
+    writeReply(res, 200, "application/json", payload, id);
     return;
   }
   const decision = authorize(state, egressor, req.method ?? "", req.url ?? "");
-  if (decision.kind === "bad") {
-    req.resume();
-    note({ egressor, via: "origin", outcome: "bad", status: 400 });
-    writeText(res, 400, "Bad Request");
-    return;
-  }
+  if (decision.kind === "bad") return reject(req, res, note, 400, "Bad Request", { id, egressor, outcome: "bad" }, hit);
   if (decision.kind === "deny") {
-    req.resume();
-    note({ egressor, via: "origin", ...(decision.upstream && { upstream: decision.upstream.id }), outcome: "deny", status: 403 });
-    writeText(res, 403, "Forbidden");
-    return;
+    return reject(req, res, note, 403, "Forbidden", { id, egressor, ...(decision.upstream && { upstream: decision.upstream.id }), outcome: "deny", denyReason: decision.reason, ...(decision.upstream?.audit && requestShape(req)) }, hit);
   }
   await onForward(req, res, egressor, decision, context);
 }
@@ -305,9 +301,7 @@ function onMetrics(req, res, metricsKey, metrics) {
     writeText(res, 407, "Proxy Authentication Required");
     return;
   }
-  const body = metrics.render();
-  res.writeHead(200, { "content-type": "text/plain; version=0.0.4", "content-length": Buffer.byteLength(body) });
-  res.end(body);
+  writeReply(res, 200, "text/plain; version=0.0.4", metrics.render());
 }
 
 /**
@@ -329,7 +323,8 @@ export async function listen(store, options = {}) {
     ...options.oauth,
   });
   const values = credentialSource(store, oauth);
-  const { onConsole, close: closeConsole } = await createConsole({ store, oauth, values, usage, log, fetch: fetchImpl, publicOrigin: options.publicOrigin, logins: options.logins });
+  const inspector = options.inspector ?? createInspector();
+  const { onConsole, close: closeConsole } = await createConsole({ store, oauth, values, usage, inspector, log, fetch: fetchImpl, publicOrigin: options.publicOrigin, logins: options.logins });
   const server = createServer((req, res) => {
     if ((req.method === "GET" || req.method === "HEAD") && (req.url === "/" || req.url?.startsWith("/?"))) {
       res.writeHead(302, { location: "/console/", "cache-control": "no-store" });
@@ -342,24 +337,32 @@ export async function listen(store, options = {}) {
     }
     if (req.url?.startsWith("/console")) {
       onConsole(req, res).catch((err) => {
-        log(JSON.stringify({ ts: new Date().toISOString(), event: "console-error", error: errorCode(err) }));
-        if (!res.headersSent) writeText(res, 500, "Internal Server Error");
-        else res.destroy();
+        logLine(log, { event: "console-error", error: errorCode(err) });
+        endError(res, 500, "Internal Server Error");
       });
       return;
     }
     const started = process.hrtime.bigint();
+    const id = requestId(req.headers);
+    const hit = IGNORED_INSPECTOR_PATHS.has(req.url) ? null : inspector.begin({ id, method: req.method, url: req.url, headers: req.headers, startedAt: started });
+    /** Logs one JSON line and updates the request counter and latency histogram. Labels stay bounded. */
     const note = (entry) => {
       logLine(log, entry);
-      recordRequest(metrics, Number(process.hrtime.bigint() - started) / 1e9, entry);
+      hit?.note(entry);
+      metrics.requests.inc({ egressor: entry.egressor ?? "none", upstream: entry.upstream ?? "none", outcome: entry.outcome, status: String(entry.status) });
+      metrics.latency.observe({ upstream: entry.upstream ?? "none" }, elapsedSec(started));
     };
-    onOrigin(req, res, { store, metrics, usage, oauth, values, fetchImpl, note }).catch((err) => {
-      note({ egressor: null, via: "origin", outcome: "error", status: 500, error: errorCode(err) });
-      if (!res.headersSent) writeText(res, 500, "Internal Server Error");
-      else res.destroy();
+    onOrigin(req, res, { store, metrics, usage, values, fetchImpl, note, log, id, hit }).catch((err) => {
+      note({ id, egressor: null, via: "origin", outcome: "error", status: 500, error: errorCode(err) });
+      hit?.finish(errorCode(err));
+      endError(res, 500, "Internal Server Error", id);
     });
   });
-  server.on("clientError", (_err, socket) => writeSocket(socket, 400, "Bad Request"));
+  server.on("clientError", (_err, socket) => {
+    if (!socket.destroyed && socket.writable) {
+      socket.end("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nBad Request\n");
+    }
+  });
   server.timeout = IDLE_MS;
   server.requestTimeout = 0;
   server.keepAliveTimeout = IDLE_MS;

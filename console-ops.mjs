@@ -12,9 +12,10 @@ const COOKIE_AGE = 315_360_000;
 
 /** A reason the operator can act on; the console shows `message` as is. Anything else thrown is a 500 with no detail. */
 export class Refusal extends Error {
-  constructor(message, status = 400) {
+  constructor(message, status = 400, body = {}) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -69,14 +70,14 @@ export function openGrantVersions(dir) {
 }
 
 /** Applies `change` to the latest state through the store's one save, answering a refusal the console can show. */
-async function save({ store }, change) {
+async function save({ store }, change, extra = {}) {
   let code;
   try {
     code = await store.update(change);
   } catch (error) {
     throw error instanceof Refusal ? error : new Refusal(error.message);
   }
-  if (code) throw new Refusal(`not saved (${code}); live until restart`, 500);
+  if (code) throw new Refusal(`not saved (${code}); live until restart`, 500, extra);
 }
 
 /** Keeps the grants about to be replaced as a version; nothing changes if it cannot be written. */
@@ -143,7 +144,7 @@ export const OPS = {
     const id = string(args, "id");
     if (Object.hasOwn(ctx.store.get().egressors, id)) throw new Refusal(`egressor ${id} already exists`);
     const key = randomBytes(32).toString("base64url");
-    await save(ctx, (state) => ({ ...state, egressors: { ...state.egressors, [id]: { key } } }));
+    await save(ctx, (state) => ({ ...state, egressors: { ...state.egressors, [id]: { key } } }), { key });
     return ok({ key });
   },
 
@@ -151,7 +152,7 @@ export const OPS = {
     const id = string(args, "id");
     if (!Object.hasOwn(ctx.store.get().egressors, id)) throw new Refusal(`egressor ${id} does not exist`);
     const key = randomBytes(32).toString("base64url");
-    await save(ctx, (state) => ({ ...state, egressors: { ...state.egressors, [id]: { key } } }));
+    await save(ctx, (state) => ({ ...state, egressors: { ...state.egressors, [id]: { key } } }), { key });
     return ok({ key });
   },
 
@@ -246,6 +247,32 @@ export const OPS = {
     if (!plain(args.state)) throw new Refusal("state: must be an object");
     await save(ctx, () => args.state);
     return ok();
+  },
+
+  async "inspector-list"({ inspector }) {
+    if (!inspector) throw new Refusal("inspector unavailable", 503);
+    return ok({ limit: inspector.limit(), maxLimit: inspector.maxLimit, count: inspector.count(), stats: inspector.stats(), entries: inspector.list() });
+  },
+
+  async "inspector-entry"({ inspector }, args) {
+    if (!inspector) throw new Refusal("inspector unavailable", 503);
+    if (!Number.isInteger(args.seq) || args.seq < 1) throw new Refusal("seq: must be a positive integer");
+    const entry = inspector.get(args.seq);
+    if (!entry) throw new Refusal("entry not found", 404);
+    return ok({ entry });
+  },
+
+  async "inspector-config"({ inspector }, args) {
+    if (!inspector) throw new Refusal("inspector unavailable", 503);
+    if (!Number.isInteger(args.limit) || args.limit < 0 || args.limit > inspector.maxLimit) {
+      throw new Refusal(`limit: must be an integer between 0 and ${inspector.maxLimit}`);
+    }
+    return ok({ ...inspector.setLimit(args.limit), maxLimit: inspector.maxLimit });
+  },
+
+  async "inspector-clear"({ inspector }) {
+    if (!inspector) throw new Refusal("inspector unavailable", 503);
+    return ok({ ...inspector.clear(), maxLimit: inspector.maxLimit });
   },
 };
 

@@ -21,9 +21,12 @@ export function authorize(state, egressor, method, url) {
   const resolved = new URL(rest, upstream.origin + upstream.base);
   if (resolved.origin !== upstream.origin || !resolved.pathname.startsWith(upstream.base)) return BAD;
   const grant = holding(state, egressor, upstream);
-  if (!grant) return { kind: "deny", upstream };
+  if (!grant) return { kind: "deny", upstream, reason: `no grant for upstream ${upstream.id}` };
   const allowed = grant.permissions.some((name) => permitted(upstream.permissions[name], method, rest));
-  if (!allowed) return { kind: "deny", upstream };
+  if (!allowed) {
+    const granted = grant.permissions.length ? grant.permissions.join(", ") : "none";
+    return { kind: "deny", upstream, reason: `${method} ${rest} not allowed by granted permissions [${granted}]` };
+  }
   return { kind: "forward", upstream, credential: grant.credential, path: upstream.normalize?.(rest) ?? rest };
 }
 

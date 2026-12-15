@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { listen } from "../../server.mjs";
-import { createUsage } from "../../usage.mjs";
+import { openUsage } from "../../usage.mjs";
 import { fixtureStore } from "./egress-state.mjs";
 
 export const PASSWORD = "console-test-password-1";
 
 /** A router on a fixture state, an upstream stub that answers 200, and helpers that talk to it over HTTP. */
-export async function start({ edit, upstream, usage = createUsage(), options = {} } = {}) {
+export async function start({ edit, upstream, usage, options = {} } = {}) {
   const { store, file } = await fixtureStore(edit);
+  const dir = dirname(file);
+  const resolvedUsage = usage ?? await openUsage(join(dir, "usage.json"), { warn: () => {} });
   const logs = [];
   const seen = [];
   const server = await listen(store, {
-    usage,
+    usage: resolvedUsage,
     ...options,
     port: 0,
     host: "127.0.0.1",
@@ -23,7 +25,6 @@ export async function start({ edit, upstream, usage = createUsage(), options = {
     },
   });
   const base = `http://127.0.0.1:${server.port}`;
-  const dir = dirname(file);
   const raw = (path, { method = "GET", headers = {}, body, redirect } = {}) =>
     fetch(`${base}${path}`, { method, headers, body, ...(redirect !== undefined && { redirect }) });
   const op = (body, { cookie, headers = {} } = {}) =>

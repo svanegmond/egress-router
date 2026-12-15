@@ -15,6 +15,8 @@ import { DAY, HOUR, numberOf, numeric, timeOf, tokenSeconds, windowsOf } from ".
  *   reply's lower-case headers report (see `windows.mjs`), on every reply whatever its status.
  * - A key issuer needs an entry in `KEY_ISSUERS` (below), which declares its credential check; an upstream whose
  *   issuer has none cannot take a pasted key.
+ * - `audit`, when true, puts the request's method and path (never the query or body) in the router's log line, for an upstream
+ *   whose writes must be traceable (a denied attempt is logged the same way).
  * - `permissions` maps each named permission to its allowed method and path rules. A request is allowed when a
  *   permission the grant holds has a matching rule. Nothing implies another permission.
  */
@@ -28,6 +30,9 @@ const anything = (path) => [rule(null, path)];
 const GMAIL = "gmail/v1/users/me";
 const DRIVE = "drive/v3";
 const CALENDAR = "calendar/v3";
+/** The repos the forge's repository permissions reach (`secrets`, `ci`); no other repo or owner. */
+const FORGEJO_REPOS = "svanegmond/(infra|swf|f2)";
+const FORGEJO_RUNS = `repos/${FORGEJO_REPOS}/actions/runs`;
 const SHEET = `v4/spreadsheets/${ID}`;
 
 const upstream = (id, spec) => Object.freeze({ id, prefix: `/${id}`, headers: bearer, ...spec });
