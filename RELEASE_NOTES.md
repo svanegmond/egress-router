@@ -2,9 +2,17 @@
 
 ## 1.4.0
 
-- Refresh from current router source. An existing 1.3.0 install should replace the tree.
-- Grant shape is unchanged from 1.3.0. Keep using `migrate-state.mjs` only when upgrading from 1.2.x state.
-- Console, metrics, and credential checks follow the current private router.
+Replace the tree. Grant shape is unchanged from 1.3.0, so a current `state.json` still loads. Use `migrate-state.mjs` only when coming from 1.2.x.
+
+What is new:
+
+- The console nav is Usage, Access, Credentials, Inspector, and Settings.
+- **Usage** is the spend and quota page (1d / 7d / 30d): hourly credit/BYOK chart, tables by egressor and by model, and links to credentials that cannot serve. Opening the page refreshes quota. Spend and cache no longer live on Access.
+- **Access** is only the grants grid (egressors × issuers), history, new egressor, and key rotation.
+- **Inspector** is off until you set a keep window (last 25 or 100, up to 500). It holds recent hits in memory: request, forwarded headers (with rewrites and strips), response, and a timing waterfall. Secrets are redacted; you can hide 407s. The nav shows a recording dot while the window is above zero.
+- **Credentials** sort by name, health, quota, and who uses them, with a summary of cannot-serve / may-not / unused. Opening the page checks every credential; Check all runs it again. The nav shows an alert when one cannot serve.
+
+Upstream list for this public build is unchanged: OpenRouter, OpenAI Codex, Anthropic, OpenCode Go, and the Google APIs.
 
 ## 1.3.0
 
